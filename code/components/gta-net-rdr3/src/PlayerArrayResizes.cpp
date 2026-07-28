@@ -21,69 +21,212 @@
 #include <udis86.h>
 #include <netBitsets.h>
 
-#define VERBOSE
+#include <array>
+#include <limits>
 
-static size_t GetDisplacementOffset(const ud_t& ud, ud_mnemonic_code mnemonic, uint64_t stackSize, uint8_t dataSize)
+static bool ReadEncodedValue(const uint8_t* address, uint8_t dataSize, int64_t* value)
 {
-	const uint8_t* instr = ud_insn_ptr(&ud);
-	size_t len = ud_insn_len(&ud);
+	if (!address || !value)
+	{
+		return false;
+	}
 
-	if (!instr || len == 0 || (dataSize != 1 && dataSize != 2 && dataSize != 4 && dataSize != 8))
+	switch (dataSize)
+	{
+		case 1:
+			*value = *reinterpret_cast<const int8_t*>(address);
+			return true;
+		case 2:
+		{
+			int16_t encodedValue;
+			memcpy(&encodedValue, address, sizeof(encodedValue));
+			*value = encodedValue;
+			return true;
+		}
+		case 4:
+		{
+			int32_t encodedValue;
+			memcpy(&encodedValue, address, sizeof(encodedValue));
+			*value = encodedValue;
+			return true;
+		}
+		case 8:
+		{
+			int64_t encodedValue;
+			memcpy(&encodedValue, address, sizeof(encodedValue));
+			*value = encodedValue;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static size_t GetDisplacementOffset(const ud_t& ud, int64_t expectedValue, uint8_t dataSize, bool* ambiguous)
+{
+	if (ambiguous)
+	{
+		*ambiguous = false;
+	}
+
+	const uint8_t* instruction = ud_insn_ptr(&ud);
+	const size_t instructionLength = ud_insn_len(&ud);
+	if (!instruction || instructionLength == 0 || dataSize == 0 || dataSize > instructionLength)
 	{
 		return SIZE_MAX;
 	}
 
-	const uint8_t* start = instr;
-	const uint8_t* end = instr + len;
-
-	int minOffset = 0;
-	uint16_t opcode = (instr[0] << 8) | instr[1];
-	
-	// these are Multiple byte opcodes. 
-	if (opcode == 0x0F38 || opcode == 0x0F3A || (opcode >= 0x0F00 && opcode <= 0x0FFF))
+	size_t foundOffset = SIZE_MAX;
+	for (size_t offset = 0; offset + dataSize <= instructionLength; ++offset)
 	{
-		minOffset = 1;
-	}
-
-	int offset = 0;
-	for (const uint8_t* p = instr; p <= end; p++)
-	{
-		uint64_t value = 0;
-		memcpy(&value, instr + offset, dataSize);
-
-		// Make sure we don't take the opcode as the value
-		if (offset <= minOffset)
+		int64_t encodedValue;
+		if (!ReadEncodedValue(instruction + offset, dataSize, &encodedValue))
 		{
-			offset++;
+			return SIZE_MAX;
+		}
+
+		if (encodedValue != expectedValue)
+		{
 			continue;
 		}
 
-		if (dataSize < 8)
+		if (foundOffset != SIZE_MAX)
 		{
-			const uint64_t mask = (1ULL << (dataSize * 8)) - 1;
-			value &= mask;
+			if (ambiguous)
+			{
+				*ambiguous = true;
+			}
+
+			return SIZE_MAX;
 		}
 
-		if (value == stackSize)
-		{
-			return offset;
-		}
-
-		offset++;
+		foundOffset = offset;
 	}
 
-	return SIZE_MAX;
+	return foundOffset;
 }
 
-template<class T>
-static inline void PatchValue(uintptr_t address, size_t offset, uint64_t origValue, uint64_t newValue)
+static bool GetOperandValue(const ud_operand* operand, int64_t* value, uint8_t* dataSize)
 {
-	T newData = (T)newValue;
-	T* addr = (T*)(address + offset);
+	if (!operand || !value || !dataSize)
+	{
+		return false;
+	}
 
-	assert(*addr == (T)origValue);
-	hook::put<T>(addr, newData);
-	assert(*addr == newData);
+	uint16_t dataBits;
+	if (operand->type == UD_OP_IMM)
+	{
+		dataBits = operand->size;
+	}
+	else if (operand->type == UD_OP_MEM)
+	{
+		dataBits = operand->offset;
+	}
+	else
+	{
+		return false;
+	}
+
+	if (dataBits == 0 || (dataBits % 8) != 0)
+	{
+		return false;
+	}
+
+	*dataSize = static_cast<uint8_t>(dataBits / 8);
+	switch (*dataSize)
+	{
+		case 1:
+			*value = operand->lval.sbyte;
+			return true;
+		case 2:
+			*value = operand->lval.sword;
+			return true;
+		case 4:
+			*value = operand->lval.sdword;
+			return true;
+		case 8:
+			*value = operand->lval.sqword;
+			return true;
+	}
+
+	return false;
+}
+
+static bool FitsEncodedWidth(int64_t value, uint8_t dataSize)
+{
+	switch (dataSize)
+	{
+		case 1:
+			return value >= std::numeric_limits<int8_t>::min() && value <= std::numeric_limits<int8_t>::max();
+		case 2:
+			return value >= std::numeric_limits<int16_t>::min() && value <= std::numeric_limits<int16_t>::max();
+		case 4:
+			return value >= std::numeric_limits<int32_t>::min() && value <= std::numeric_limits<int32_t>::max();
+		case 8:
+			return true;
+	}
+
+	return false;
+}
+
+static int GetGeneralPurposeRegisterIndex(enum ud_type reg)
+{
+	if (reg >= UD_R_RAX && reg <= UD_R_R15)
+	{
+		return reg - UD_R_RAX;
+	}
+
+	if (reg >= UD_R_EAX && reg <= UD_R_R15D)
+	{
+		return reg - UD_R_EAX;
+	}
+
+	if (reg >= UD_R_AX && reg <= UD_R_R15W)
+	{
+		return reg - UD_R_AX;
+	}
+
+	if (reg >= UD_R_AL && reg <= UD_R_BL)
+	{
+		return reg - UD_R_AL;
+	}
+
+	if (reg >= UD_R_AH && reg <= UD_R_BH)
+	{
+		return reg - UD_R_AH;
+	}
+
+	if (reg >= UD_R_SPL && reg <= UD_R_DIL)
+	{
+		return 4 + (reg - UD_R_SPL);
+	}
+
+	if (reg >= UD_R_R8B && reg <= UD_R_R15B)
+	{
+		return 8 + (reg - UD_R_R8B);
+	}
+
+	return -1;
+}
+
+static bool IsSameGeneralPurposeRegister(enum ud_type left, enum ud_type right)
+{
+	const int leftIndex = GetGeneralPurposeRegisterIndex(left);
+	return leftIndex >= 0 && leftIndex == GetGeneralPurposeRegisterIndex(right);
+}
+
+static bool IsExecutableMemoryProtection(DWORD protection)
+{
+	switch (protection & 0xFF)
+	{
+		case PAGE_EXECUTE:
+		case PAGE_EXECUTE_READ:
+		case PAGE_EXECUTE_READWRITE:
+		case PAGE_EXECUTE_WRITECOPY:
+			return true;
+	}
+
+	return false;
 }
 
 struct StackResizes
@@ -92,307 +235,644 @@ struct StackResizes
 	int newStackSize;
 };
 
-template<int NewStackSize, int kMaxInstructions = 2048, int kMaxStackResizes = 128>
-void IncreaseFunctionStack(void* address, std::initializer_list<StackResizes> list)
+enum class StackEditKind : uint8_t
 {
-	auto getImmValue = [](const struct ud_operand* operand, uint8_t* size = nullptr) -> int64_t
+	Allocation,
+	Restoration,
+	Relocation
+};
+
+struct StackEdit
+{
+	const uint8_t* address;
+	uintptr_t instructionAddress;
+	size_t instructionOffset;
+	int64_t originalValue;
+	int64_t newValue;
+	uint8_t dataSize;
+	StackEditKind kind;
+};
+
+template<size_t kMaxStackResizes>
+struct StackPreflight
+{
+	std::array<StackEdit, kMaxStackResizes> edits{};
+	size_t editCount = 0;
+	size_t decodedInstructionCount = 0;
+	size_t allocationCount = 0;
+	size_t restorationCount = 0;
+	size_t relocationCount = 0;
+	int64_t oldFrameSize = -1;
+	const char* refusalReason = nullptr;
+};
+
+template<size_t kMaxStackResizes>
+static bool AddStackEdit(StackPreflight<kMaxStackResizes>* preflight, const ud_t& ud, int64_t originalValue, int64_t newValue, uint8_t dataSize, StackEditKind kind)
+{
+	static_assert(kMaxStackResizes > 1, "IncreaseFunctionStack edit capacity must leave room for overflow detection");
+
+	if (!preflight)
 	{
-		if (!operand)
-		{
-			return 0;
-		}
+		return false;
+	}
 
-		uint8_t dataSize = 0;
-		if (operand->type == UD_OP_IMM)
-		{
-			dataSize = operand->size / 8; // Immediate size in bytes
-		}
-		else if (operand->type == UD_OP_MEM && (operand->offset != 0 && operand->offset <= 64))
-		{
-			dataSize = operand->offset / 8;
-		}
-		else
-		{
-			if (size)
-			{
-				*size = 0;
-			}
-			return 0;
-		}
+	// A saturated plan is treated as ambiguous, so keep one slot unused.
+	if (preflight->editCount + 1 >= kMaxStackResizes)
+	{
+		preflight->refusalReason = "edit list reached capacity";
+		return false;
+	}
 
-		int64_t disp = 0;
-		switch (dataSize)
-		{
-			case 1:
-				disp = operand->lval.sbyte;
-				break;
-			case 2:
-				disp = operand->lval.sword;
-				break;
-			case 4:
-				disp = operand->lval.sdword;
-				break;
-			case 8:
-				disp = operand->lval.sqword;
-				break;
-			default:
-				__debugbreak();
-				break;
-		}
+	if (!FitsEncodedWidth(newValue, dataSize))
+	{
+		preflight->refusalReason = "replacement would overflow or truncate its destination width";
+		return false;
+	}
 
-		if (size)
-		{
-			*size = dataSize;
-		}
+	bool ambiguous = false;
+	const size_t instructionOffset = GetDisplacementOffset(ud, originalValue, dataSize, &ambiguous);
+	if (instructionOffset == SIZE_MAX)
+	{
+		preflight->refusalReason = ambiguous
+			? "instruction encoding is ambiguous"
+			: "instruction operand offset calculation returned SIZE_MAX";
+		return false;
+	}
 
-		return disp;
+	const uint8_t* instruction = ud_insn_ptr(&ud);
+	const size_t instructionLength = ud_insn_len(&ud);
+	if (instructionOffset > instructionLength || dataSize > instructionLength - instructionOffset)
+	{
+		preflight->refusalReason = "instruction operand exceeds the decoded instruction";
+		return false;
+	}
+
+	int64_t encodedValue;
+	if (!ReadEncodedValue(instruction + instructionOffset, dataSize, &encodedValue) || encodedValue != originalValue)
+	{
+		preflight->refusalReason = "original immediate or displacement does not match the expected value";
+		return false;
+	}
+
+	const uintptr_t instructionAddress = static_cast<uintptr_t>(ud_insn_off(&ud));
+	if (instructionAddress > std::numeric_limits<uintptr_t>::max() - instructionOffset)
+	{
+		preflight->refusalReason = "edit address calculation overflowed";
+		return false;
+	}
+
+	const uintptr_t editStart = instructionAddress + instructionOffset;
+	const uintptr_t editEnd = editStart + dataSize;
+	if (editEnd < editStart)
+	{
+		preflight->refusalReason = "edit address calculation overflowed";
+		return false;
+	}
+
+	for (size_t i = 0; i < preflight->editCount; ++i)
+	{
+		const StackEdit& existing = preflight->edits[i];
+		const uintptr_t existingStart = existing.instructionAddress + existing.instructionOffset;
+		const uintptr_t existingEnd = existingStart + existing.dataSize;
+		if (editStart < existingEnd && existingStart < editEnd)
+		{
+			preflight->refusalReason = "proposed edits overlap or are ambiguous";
+			return false;
+		}
+	}
+
+	preflight->edits[preflight->editCount++] = {
+		instruction + instructionOffset,
+		instructionAddress,
+		instructionOffset,
+		originalValue,
+		newValue,
+		dataSize,
+		kind
 	};
+
+	return true;
+}
+
+static const StackResizes* FindStackResize(std::initializer_list<StackResizes> list, int64_t oldStackSize, bool* ambiguous)
+{
+	if (ambiguous)
+	{
+		*ambiguous = false;
+	}
+
+	const StackResizes* match = nullptr;
+	for (const StackResizes& resize : list)
+	{
+		if (resize.oldStackSize != oldStackSize)
+		{
+			continue;
+		}
+
+		if (match)
+		{
+			if (ambiguous)
+			{
+				*ambiguous = true;
+			}
+
+			return nullptr;
+		}
+
+		match = &resize;
+	}
+
+	return match;
+}
+
+template<int NewStackSize, int kMaxInstructions, size_t kMaxStackResizes>
+static StackPreflight<kMaxStackResizes> DiscoverFunctionStackEdits(
+	uintptr_t targetAddress,
+	const uint8_t* code,
+	size_t codeSize,
+	std::initializer_list<StackResizes> list)
+{
+	static_assert(NewStackSize > 0, "IncreaseFunctionStack requires a positive frame size");
+	static_assert(kMaxInstructions > 0, "IncreaseFunctionStack requires a positive instruction limit");
+
+	StackPreflight<kMaxStackResizes> preflight;
+	if (!code || codeSize == 0)
+	{
+		preflight.refusalReason = "disassembly input is empty";
+		return preflight;
+	}
+
+	for (auto resize = list.begin(); resize != list.end(); ++resize)
+	{
+		if (resize->oldStackSize < 0 || resize->newStackSize < 0)
+		{
+			preflight.refusalReason = "relocation mapping contains an unsupported value";
+			return preflight;
+		}
+
+		for (auto other = resize + 1; other != list.end(); ++other)
+		{
+			if (resize->oldStackSize == other->oldStackSize)
+			{
+				preflight.refusalReason = "relocation mapping is ambiguous";
+				return preflight;
+			}
+		}
+	}
 
 	ud_t ud;
 	ud_init(&ud);
 	ud_set_mode(&ud, 64);
+	ud_set_pc(&ud, targetAddress);
+	ud_set_input_buffer(&ud, code, codeSize);
 
-	// set the program counter
-	ud_set_pc(&ud, reinterpret_cast<uint64_t>(address));
-
-	// set the input buffer
-	ud_set_input_buffer(&ud, reinterpret_cast<uint8_t*>(address), INT32_MAX);
-
-	int64_t functionStackSize = -1;
-	bool attemptStackRelocation = list.size() >= 1;
-
-	struct StackInfo
-	{
-	public:
-		uintptr_t address;
-		size_t offset;
-		uint64_t origValue;
-		uint8_t dataSize;
-	};
-
-	StackInfo stackData[kMaxStackResizes]{};
-	size_t stackCount = 0;
-
-	for (int i = 0; i < kMaxInstructions; i++)
+	bool reachedReturn = false;
+	enum ud_type pendingRestorationRegister = UD_NONE;
+	for (int instructionIndex = 0; instructionIndex < kMaxInstructions; ++instructionIndex)
 	{
 		if (!ud_disassemble(&ud))
 		{
-			// Nothing else to disassemble
-			break;
-		}
-																																																																																																						
-		uint8_t size;
-		uint64_t dataSize;
-		ud_mnemonic_code mnemonic = ud_insn_mnemonic(&ud);
-
-		// if this is a retn, we've likely reached the end of the function.
-		if (mnemonic == UD_Iret)
-		{
+			preflight.refusalReason = "disassembly ended before the function boundary";
 			break;
 		}
 
-		auto addr = ud_insn_off(&ud);
-
-        const auto* op0 = ud_insn_opr(&ud, 0);
-		const auto* op1 = ud_insn_opr(&ud, 1);
-
-		bool validOperands = op0 && op1;
-
-		// Handle sub/add
-		if ((mnemonic == UD_Isub || mnemonic == UD_Iadd) && validOperands 
-			&& op0->type == UD_OP_REG && op0->base == UD_R_RSP && op1->type == UD_OP_IMM)
+		++preflight.decodedInstructionCount;
+		const ud_mnemonic_code mnemonic = ud_insn_mnemonic(&ud);
+		if (mnemonic == UD_Iinvalid)
 		{
-			// op1 is immediate value
-			dataSize = getImmValue(op1, &size);
-
-#ifdef VERBOSE
-			trace("Found 0x%llx: %s %s, 0x%llx\n",
-			ud_insn_off(&ud),
-			ud_lookup_mnemonic(mnemonic),
-			(op0->base == UD_R_RSP) ? "RSP" : "RBP",
-			dataSize);
-#endif
-
-			size_t offset = GetDisplacementOffset(ud, mnemonic, dataSize, size);
-			stackData[stackCount++] = { addr, offset, dataSize, size };
-
-			// if this is restoring the stack pointer, we can currently assume this is the end of the function and break out here
-			if (mnemonic == UD_Iadd)
-			{
-				break;
-			}
-
-			functionStackSize = dataSize;
+			preflight.refusalReason = "disassembly produced an invalid instruction";
+			break;
 		}
 
-		// If we haven't gotten the stack size of the function. Then skip.
-		if (functionStackSize == -1)
+		if (mnemonic == UD_Iret || mnemonic == UD_Iretf)
 		{
+			reachedReturn = true;
+			break;
+		}
+
+		const ud_operand* op0 = ud_insn_opr(&ud, 0);
+		const ud_operand* op1 = ud_insn_opr(&ud, 1);
+		const bool completesIndirectRestoration =
+			pendingRestorationRegister != UD_NONE &&
+			mnemonic == UD_Imov &&
+			op0 &&
+			op1 &&
+			op0->type == UD_OP_REG &&
+			op0->base == UD_R_RSP &&
+			op1->type == UD_OP_REG &&
+			op1->base == pendingRestorationRegister;
+
+		if (completesIndirectRestoration)
+		{
+			++preflight.restorationCount;
+			pendingRestorationRegister = UD_NONE;
 			continue;
 		}
 
-		// LEA is a special case as the function may be using it to restore rsp
-		if (mnemonic == UD_Ilea && validOperands)
+		if (pendingRestorationRegister != UD_NONE)
 		{
-			size_t offset = SIZE_MAX;
-
-			// LEA: op0 = reg, op1 = mem
-			if (op0->type == UD_OP_REG && op1->type == UD_OP_MEM && op1->base == UD_R_RSP)
+			for (unsigned int operandIndex = 0; operandIndex < 4; ++operandIndex)
 			{
-				dataSize = getImmValue(op1, &size);
-				offset = GetDisplacementOffset(ud, mnemonic, dataSize, size);
-
-#ifdef VERBOSE
-				trace("Found 0x%llx LEA %s, [RSP+0x%llx] (size=%zu, offset=%zu)\n",
-				ud_insn_off(&ud),
-				ud_lookup_mnemonic(mnemonic),
-				dataSize,
-				size,
-				offset);
-#endif
-
-				if (offset == SIZE_MAX)
+				const ud_operand* operand = ud_insn_opr(&ud, operandIndex);
+				if (operand && operand->type == UD_OP_REG && IsSameGeneralPurposeRegister(operand->base, pendingRestorationRegister))
 				{
-					continue;
+					preflight.refusalReason = "indirect stack restoration register is reused before restoring RSP";
+					break;
 				}
+			}
 
-				// Check if this LEA restores RSP
-				if (dataSize == functionStackSize)
+			if (preflight.refusalReason)
+			{
+				break;
+			}
+		}
+
+		if (mnemonic == UD_Imov && op0 && op0->type == UD_OP_REG && op0->base == UD_R_RSP)
+		{
+			preflight.refusalReason = "stack pointer write does not complete the discovered restoration";
+			break;
+		}
+
+		const bool adjustsStackPointer =
+			op0 &&
+			op1 &&
+			op0->type == UD_OP_REG &&
+			op0->base == UD_R_RSP &&
+			op1->type == UD_OP_IMM &&
+			(mnemonic == UD_Isub || mnemonic == UD_Iadd);
+
+		if (adjustsStackPointer)
+		{
+			int64_t operandValue;
+			uint8_t operandSize;
+			if (!GetOperandValue(op1, &operandValue, &operandSize))
+			{
+				preflight.refusalReason = "stack immediate has an unsupported operand or data size";
+				break;
+			}
+
+			if (mnemonic == UD_Isub)
+			{
+				++preflight.allocationCount;
+				if (preflight.allocationCount != 1 || preflight.oldFrameSize != -1)
 				{
-					stackData[stackCount++] = { addr, offset, dataSize, size };
+					preflight.refusalReason = "stack allocation count is unexpected";
 					break;
 				}
 
-				if (attemptStackRelocation)
+				if (operandValue <= 0)
 				{
-					stackData[stackCount++] = { addr, offset, dataSize, size };
+					preflight.refusalReason = "stack allocation has an unsupported value";
+					break;
+				}
+
+				preflight.oldFrameSize = operandValue;
+				if (!AddStackEdit(&preflight, ud, operandValue, NewStackSize, operandSize, StackEditKind::Allocation))
+				{
+					break;
+				}
+			}
+			else
+			{
+				++preflight.restorationCount;
+				if (preflight.oldFrameSize == -1)
+				{
+					preflight.refusalReason = "stack restoration precedes the stack allocation";
+					break;
+				}
+
+				if (operandValue != preflight.oldFrameSize)
+				{
+					preflight.refusalReason = "stack restoration does not match the allocation";
+					break;
+				}
+
+				if (preflight.restorationCount != 1)
+				{
+					preflight.refusalReason = "stack restoration count is unexpected";
+					break;
+				}
+
+				if (!AddStackEdit(&preflight, ud, operandValue, NewStackSize, operandSize, StackEditKind::Restoration))
+				{
+					break;
+				}
+			}
+
+			continue;
+		}
+
+		const bool stackFrameLea =
+			mnemonic == UD_Ilea &&
+			op0 &&
+			op1 &&
+			op0->type == UD_OP_REG &&
+			op1->type == UD_OP_MEM &&
+			op1->base == UD_R_RSP;
+
+		if (stackFrameLea)
+		{
+			int64_t operandValue;
+			uint8_t operandSize;
+			if (!GetOperandValue(op1, &operandValue, &operandSize))
+			{
+				preflight.refusalReason = "stack displacement has an unsupported operand or data size";
+				break;
+			}
+
+			if (op0->base == UD_R_RSP && preflight.oldFrameSize == -1)
+			{
+				preflight.refusalReason = "stack restoration precedes the stack allocation";
+				break;
+			}
+
+			if (op0->base == UD_R_RSP && operandValue != preflight.oldFrameSize)
+			{
+				preflight.refusalReason = "stack restoration does not match the allocation";
+				break;
+			}
+
+			if (preflight.oldFrameSize != -1 && operandValue == preflight.oldFrameSize)
+			{
+				if (preflight.restorationCount != 0 || pendingRestorationRegister != UD_NONE)
+				{
+					preflight.refusalReason = "stack restoration count is unexpected or ambiguous";
+					break;
+				}
+
+				if (!AddStackEdit(&preflight, ud, operandValue, NewStackSize, operandSize, StackEditKind::Restoration))
+				{
+					break;
+				}
+
+				if (op0->base == UD_R_RSP)
+				{
+					++preflight.restorationCount;
+				}
+				else
+				{
+					pendingRestorationRegister = op0->base;
 				}
 
 				continue;
 			}
 		}
 
-		// if we aren't attempting stack relocation, this code isn't needed.
-		if (!attemptStackRelocation || !validOperands)
+		if (preflight.oldFrameSize == -1 || list.size() == 0)
 		{
 			continue;
 		}
 
-		//op0 - register
-		//op1 - immediate
-
-		// if op0 is mem
-		if (op0->type == UD_OP_MEM)
+		for (unsigned int operandIndex = 0; operandIndex < 4; ++operandIndex)
 		{
-			// if immediate value
-			if (op1->type == UD_OP_IMM && op0->base == UD_R_RSP)
+			const ud_operand* operand = ud_insn_opr(&ud, operandIndex);
+			if (!operand || operand->type != UD_OP_MEM || operand->base != UD_R_RSP || operand->offset == 0)
 			{
-				dataSize = getImmValue(op0, &size);
-#ifdef VERBOSE
-				trace("Found 0x%llx: %s [%s%+lld]\n",
-				ud_insn_off(&ud),
-				ud_lookup_mnemonic(mnemonic),
-				(op0->base == UD_R_RSP) ? "RSP" : "RBP",
-				dataSize);
-#endif
-				size_t offset = GetDisplacementOffset(ud, mnemonic, dataSize, size);
-				stackData[stackCount++] = { addr, offset, dataSize, size };
 				continue;
 			}
 
-			if (op1->type == UD_OP_REG && op0->base == UD_R_RSP)
+			int64_t operandValue;
+			uint8_t operandSize;
+			if (!GetOperandValue(operand, &operandValue, &operandSize))
 			{
-				dataSize = getImmValue(op0, &size);
+				preflight.refusalReason = "stack displacement has an unsupported operand or data size";
+				break;
+			}
 
-#ifdef VERBOSE
-				trace("Found 0x%llx: %s [%s%+lld]\n",
-				ud_insn_off(&ud),
-				ud_lookup_mnemonic(mnemonic),
-				(op0->base == UD_R_RSP) ? "RSP" : "RBP",
-				getImmValue(op0));
-#endif
-				size_t offset = GetDisplacementOffset(ud, mnemonic, dataSize, size);
+			bool ambiguousResize = false;
+			const StackResizes* resize = FindStackResize(list, operandValue, &ambiguousResize);
+			if (ambiguousResize)
+			{
+				preflight.refusalReason = "relocation mapping is ambiguous";
+				break;
+			}
 
-				stackData[stackCount++] = { addr, offset, dataSize, size };
+			if (!resize)
+			{
 				continue;
 			}
+
+			if (!AddStackEdit(&preflight, ud, operandValue, resize->newStackSize, operandSize, StackEditKind::Relocation))
+			{
+				break;
+			}
+
+			++preflight.relocationCount;
 		}
 
-		if (op0->type == UD_OP_REG && op1->type == UD_OP_MEM && op1->base == UD_R_RSP)
+		if (preflight.refusalReason)
 		{
-			dataSize = getImmValue(op1, &size);
-
-#ifdef VERBOSE
-			trace("Found 0x%llx: %s [%s%+lld]\n",
-			ud_insn_off(&ud),
-			ud_lookup_mnemonic(mnemonic),
-			(op1->base == UD_R_RSP) ? "RSP" : "RBP",
-			getImmValue(op1));
-#endif
-			size_t offset = GetDisplacementOffset(ud, mnemonic, dataSize, size);
-			stackData[stackCount++] = { addr, offset, dataSize, size };
-			continue;
+			break;
 		}
 	}
 
-	int stackFrameReplaced = 0;
-	for (const StackInfo& val : stackData)
+	if (!preflight.refusalReason && !reachedReturn)
 	{
-		int newValue = (val.origValue == functionStackSize) ? NewStackSize : -1;
-		if (newValue == -1 && attemptStackRelocation )
+		preflight.refusalReason =
+			(preflight.decodedInstructionCount >= static_cast<size_t>(kMaxInstructions))
+			? "disassembly exceeded the intended function boundary"
+			: "disassembly is incomplete";
+	}
+
+	if (!preflight.refusalReason && preflight.oldFrameSize == -1)
+	{
+		preflight.refusalReason = "stack allocation edit is missing";
+	}
+
+	if (!preflight.refusalReason && pendingRestorationRegister != UD_NONE)
+	{
+		preflight.refusalReason = "indirect stack restoration is incomplete";
+	}
+
+	if (!preflight.refusalReason && preflight.allocationCount != 1)
+	{
+		preflight.refusalReason = "stack allocation count is unexpected";
+	}
+
+	if (!preflight.refusalReason && preflight.restorationCount == 0)
+	{
+		preflight.refusalReason = "required stack restoration edit is missing";
+	}
+
+	if (!preflight.refusalReason && preflight.restorationCount != 1)
+	{
+		preflight.refusalReason = "stack restoration count is unexpected";
+	}
+
+	if (!preflight.refusalReason)
+	{
+		for (const StackResizes& resize : list)
 		{
-			for (auto& value : list)
+			bool found = false;
+			for (size_t editIndex = 0; editIndex < preflight.editCount; ++editIndex)
 			{
-				if (value.oldStackSize == val.origValue)
+				const StackEdit& edit = preflight.edits[editIndex];
+				if (edit.kind == StackEditKind::Relocation && edit.originalValue == resize.oldStackSize && edit.newValue == resize.newStackSize)
 				{
-					newValue = value.newStackSize;
+					found = true;
+					break;
 				}
 			}
-		}
 
-		if (newValue == -1)
-		{
-			continue;
-		}
-
-#ifdef VERBOSE
-		trace("Changing value 0x%x (0x%x): 0x%x -> 0x%x\n", val.address + val.offset, val.address, val.origValue, newValue);
-#endif
-
-		int64_t disp = 0;
-		switch (val.dataSize)
-		{
-			// 1 byte / 8 bit
-			case 1:
-				PatchValue<uint8_t>(val.address, val.offset, val.origValue, newValue);
+			if (!found)
+			{
+				preflight.refusalReason = "required stack relocation edit is missing";
 				break;
-			// 2 bytes / 16 bit
-			case 2:
-				PatchValue<uint16_t>(val.address, val.offset, val.origValue, newValue);
-				break;
-			// 4 bytes / 32 bit
-			case 4:
-				PatchValue<uint32_t>(val.address, val.offset, val.origValue, newValue);
-				break;
-			// 8 bytes / 64 bit
-			case 8:
-				PatchValue<uint64_t>(val.address, val.offset, val.origValue, newValue);
-				break;
-			default:
-				disp = 0;
-				__debugbreak();
-				break;
-		}
-
-		if (val.origValue == functionStackSize)
-		{
-			stackFrameReplaced++;
+			}
 		}
 	}
 
-	// Make sure that both the stack frame allocation and stack frame have been replaced.
-	assert(stackFrameReplaced == 2);
+	return preflight;
 }
+
+template<size_t kMaxStackResizes>
+static bool RevalidateStackEdits(StackPreflight<kMaxStackResizes>* preflight)
+{
+	for (size_t i = 0; i < preflight->editCount; ++i)
+	{
+		const StackEdit& edit = preflight->edits[i];
+		int64_t encodedValue;
+		if (!ReadEncodedValue(edit.address, edit.dataSize, &encodedValue) || encodedValue != edit.originalValue)
+		{
+			preflight->refusalReason = "original immediate or displacement changed before application";
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static void ApplyStackEdit(const StackEdit& edit)
+{
+	switch (edit.dataSize)
+	{
+		case 1:
+			hook::put<uint8_t>(const_cast<uint8_t*>(edit.address), static_cast<uint8_t>(edit.newValue));
+			break;
+		case 2:
+			hook::put<uint16_t>(reinterpret_cast<uint16_t*>(const_cast<uint8_t*>(edit.address)), static_cast<uint16_t>(edit.newValue));
+			break;
+		case 4:
+			hook::put<uint32_t>(reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(edit.address)), static_cast<uint32_t>(edit.newValue));
+			break;
+		case 8:
+			hook::put<uint64_t>(reinterpret_cast<uint64_t*>(const_cast<uint8_t*>(edit.address)), static_cast<uint64_t>(edit.newValue));
+			break;
+	}
+}
+
+template<int NewStackSize, int kMaxInstructions = 2048, int kMaxStackResizes = 128>
+void IncreaseFunctionStack(const char* label, void* address, std::initializer_list<StackResizes> list)
+{
+	static_assert(kMaxStackResizes > 1, "IncreaseFunctionStack edit capacity must leave room for overflow detection");
+	static_assert(static_cast<size_t>(kMaxInstructions) <= std::numeric_limits<size_t>::max() / 15, "IncreaseFunctionStack decode window overflows size_t");
+
+	size_t codeSize = 0;
+	uintptr_t targetRva = std::numeric_limits<uintptr_t>::max();
+	MEMORY_BASIC_INFORMATION memoryInfo{};
+	if (address &&
+		VirtualQuery(address, &memoryInfo, sizeof(memoryInfo)) == sizeof(memoryInfo) &&
+		memoryInfo.State == MEM_COMMIT &&
+		!(memoryInfo.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+		IsExecutableMemoryProtection(memoryInfo.Protect))
+	{
+		const uintptr_t targetAddress = reinterpret_cast<uintptr_t>(address);
+		const uintptr_t regionBase = reinterpret_cast<uintptr_t>(memoryInfo.BaseAddress);
+		const uintptr_t allocationBase = reinterpret_cast<uintptr_t>(memoryInfo.AllocationBase);
+		if (targetAddress >= regionBase &&
+			targetAddress >= allocationBase &&
+			memoryInfo.RegionSize <= std::numeric_limits<uintptr_t>::max() - regionBase)
+		{
+			const uintptr_t regionEnd = regionBase + memoryInfo.RegionSize;
+			if (targetAddress < regionEnd)
+			{
+				targetRva = targetAddress - allocationBase;
+				const size_t availableBytes = static_cast<size_t>(regionEnd - targetAddress);
+				const size_t maximumDecodeBytes = static_cast<size_t>(kMaxInstructions) * 15;
+				codeSize = (std::min)(availableBytes, maximumDecodeBytes);
+			}
+		}
+	}
+
+	auto preflight = DiscoverFunctionStackEdits<NewStackSize, kMaxInstructions, static_cast<size_t>(kMaxStackResizes)>(
+		reinterpret_cast<uintptr_t>(address),
+		reinterpret_cast<const uint8_t*>(address),
+		codeSize,
+		list);
+
+	if (codeSize == 0)
+	{
+		preflight.refusalReason = "target is not in a committed executable memory region";
+	}
+
+	if (!preflight.refusalReason)
+	{
+		RevalidateStackEdits(&preflight);
+	}
+
+	trace(
+		"IncreaseFunctionStack preflight: label=%s targetRva=0x%llx oldFrame=0x%llx newFrame=0x%x decoded=%zu edits=%zu allocations=%zu restorations=%zu relocations=%zu result=%s\n",
+		label,
+		static_cast<unsigned long long>(targetRva),
+		preflight.oldFrameSize,
+		NewStackSize,
+		preflight.decodedInstructionCount,
+		preflight.editCount,
+		preflight.allocationCount,
+		preflight.restorationCount,
+		preflight.relocationCount,
+		preflight.refusalReason ? preflight.refusalReason : "validated");
+
+	if (preflight.refusalReason)
+	{
+		FatalError("IncreaseFunctionStack preflight refused for %s at RVA 0x%llx: %s", label, static_cast<unsigned long long>(targetRva), preflight.refusalReason);
+		return;
+	}
+
+	for (size_t editIndex = 0; editIndex < preflight.editCount; ++editIndex)
+	{
+		ApplyStackEdit(preflight.edits[editIndex]);
+	}
+}
+
+#ifdef _DEBUG
+static void RunIncreaseFunctionStackNegativePreflightTest()
+{
+	uint8_t fixture[] = {
+		0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+		0x48, 0x83, 0xC4, 0x20, // add rsp, 0x20
+		0xC3                    // ret
+	};
+
+	// Perturb the expected restoration immediate before discovery.
+	fixture[7] = 0x28;
+	uint8_t fixtureBeforePreflight[sizeof(fixture)];
+	memcpy(fixtureBeforePreflight, fixture, sizeof(fixture));
+
+	auto preflight = DiscoverFunctionStackEdits<0x30, 16, 8>(
+		reinterpret_cast<uintptr_t>(fixture),
+		fixture,
+		sizeof(fixture),
+		{});
+
+	const bool refusedForMismatch =
+		preflight.refusalReason &&
+		strcmp(preflight.refusalReason, "stack restoration does not match the allocation") == 0;
+	const bool fixtureUnchanged = memcmp(fixture, fixtureBeforePreflight, sizeof(fixture)) == 0;
+
+	trace(
+		"IncreaseFunctionStack negative preflight: label=restoration-immediate-mismatch result=%s unchanged=%s\n",
+		preflight.refusalReason ? preflight.refusalReason : "unexpectedly validated",
+		fixtureUnchanged ? "true" : "false");
+
+	if (!refusedForMismatch || !fixtureUnchanged)
+	{
+		FatalError("IncreaseFunctionStack negative preflight test failed for restoration-immediate-mismatch (reason=%s, unchanged=%s)",
+			preflight.refusalReason ? preflight.refusalReason : "unexpectedly validated",
+			fixtureUnchanged ? "true" : "false");
+	}
+}
+#endif
 
 static const uint8_t kMaxPlayers = 128;
 
@@ -1157,6 +1637,10 @@ static HookFunction hookFunction([]()
 
 	// Support entity migration for >32 in CNetObjProximityMigrateable::_passOutOfScope & CNetObjPedBase::_passOutOfScope
 	{
+#ifdef _DEBUG
+		RunIncreaseFunctionStackNegativePreflightTest();
+#endif
+
 		// 256 * 8: 256 players, ptr size
 		// 256 * 4: 256 players, int size
 		constexpr int ptrsBase = 0x20;
@@ -1164,9 +1648,9 @@ static HookFunction hookFunction([]()
 		constexpr int intsBase = ptrsBase + (256 * 8);
 
 		// CNetObjProximityMigrateable::_passOutOfScope
-		IncreaseFunctionStack<stackSize>(hook::get_pattern<char>("48 81 EC ? ? ? ? 80 3D ? ? ? ? ? 48 8B D9 0F 84", -0x15), { { 0x120, intsBase } });
+		IncreaseFunctionStack<stackSize>("CNetObjProximityMigrateable::_passOutOfScope", hook::get_pattern<char>("48 81 EC ? ? ? ? 80 3D ? ? ? ? ? 48 8B D9 0F 84", -0x15), { { 0x120, intsBase } });
 		// CNetObjPedBase::_passOutOfScope
-		IncreaseFunctionStack<stackSize>(hook::get_pattern<char>("48 81 EC ? ? ? ? 48 8B 71 ? 48 8B D9 48 85 F6", -0x15), { { 0x120, intsBase } });
+		IncreaseFunctionStack<stackSize>("CNetObjPedBase::_passOutOfScope", hook::get_pattern<char>("48 81 EC ? ? ? ? 48 8B 71 ? 48 8B D9 48 85 F6", -0x15), { { 0x120, intsBase } });
 	}
 
 	// Resize stack to support >32 players for boat population turn taking
@@ -1175,7 +1659,7 @@ static HookFunction hookFunction([]()
 		constexpr int stackSize = ptrsBase + (kMaxPlayers * 8) + 0x10;
 		constexpr int intBase = ptrsBase + (kMaxPlayers * 8);
 
-		IncreaseFunctionStack<stackSize>(hook::get_pattern<char>("48 81 EC ? ? ? ? 8B E9 E8", -0x10), { { 0x120, intBase } });
+		IncreaseFunctionStack<stackSize>("boat population turn taking", hook::get_pattern<char>("48 81 EC ? ? ? ? 8B E9 E8", -0x10), { { 0x120, intBase } });
 	}
 
 	// Resize stack to support >32 players when updating task sequences
@@ -1184,7 +1668,7 @@ static HookFunction hookFunction([]()
 		constexpr int stackSize = ptrsBase + (kMaxPlayers * 8) + 0x10;
 		constexpr int intBase = ptrsBase + (kMaxPlayers * 8);
  
-		IncreaseFunctionStack<stackSize>(hook::get_pattern<char>("48 81 EC ? ? ? ? 41 8A D9 45 8B F8", -24), { { 0x188, intBase } });
+		IncreaseFunctionStack<stackSize>("task-sequence update", hook::get_pattern<char>("48 81 EC ? ? ? ? 41 8A D9 45 8B F8", -24), { { 0x188, intBase } });
 	}
 
 	// Resize stack to support >32 players with REQUEST_IS_VOLUME_EMPTY netEvent
@@ -1193,7 +1677,7 @@ static HookFunction hookFunction([]()
 		constexpr int arraySize = (kMaxPlayers * 8);
 		constexpr int stackSize = ptrsBase + arraySize;
 
-		IncreaseFunctionStack<stackSize, 2048, 8>(hook::get_pattern<char>("48 81 EC ? ? ? ? 41 8A D8 4C 8B F2 4C 8B F9", -0x14), { });
+		IncreaseFunctionStack<stackSize, 2048, 8>("REQUEST_IS_VOLUME_EMPTY", hook::get_pattern<char>("48 81 EC ? ? ? ? 41 8A D8 4C 8B F2 4C 8B F9", -0x14), { });
 		// memset 0x100 -> arraySize
 		hook::put<uint32_t>(hook::get_pattern<uint32_t>("41 B8 ? ? ? ? 48 8D 4C 24 ? E8 ? ? ? ? 84 DB", 2), arraySize);
 	}
@@ -1204,7 +1688,7 @@ static HookFunction hookFunction([]()
 		// 0x30: previous stack size (also containing an int[1])
 		// 16: extra int[4] ontop of present int[1] allocation.
 		constexpr int stackSize = ptrsBase + 16;
-		IncreaseFunctionStack<stackSize>(hook::get_pattern<char>("48 83 EC ? 83 B9 ? ? ? ? ? 4C 8B FA 48 8B F9", -0x14), {});
+		IncreaseFunctionStack<stackSize>("NETWORK_BOUNTY_HUNT_EVENT", hook::get_pattern<char>("48 83 EC ? 83 B9 ? ? ? ? ? 4C 8B FA 48 8B F9", -0x14), {});
 	}
 
 	// Resize stack to support new bitset size for CGivePickupRewardsEvent
@@ -1213,7 +1697,7 @@ static HookFunction hookFunction([]()
 		// 0x20: previous stack size, containing an int[1] bitset.
 		// +16 for an extra int[4] to go ontop of the int[1] allocation at the end of the old stack.
 		constexpr int stackSize = ptrsBase + 16;
-		IncreaseFunctionStack<stackSize>(hook::get_pattern("48 83 EC ? 8B 1D ? ? ? ? 4C 8B F1", -0x14), {});
+		IncreaseFunctionStack<stackSize>("CGivePickupRewardsEvent", hook::get_pattern("48 83 EC ? 8B 1D ? ? ? ? 4C 8B F1", -0x14), {});
 	}
 
 	// Resize stack for pending players
@@ -1222,7 +1706,7 @@ static HookFunction hookFunction([]()
 		constexpr int intSize = 0x20 + (sizeof(void*) * kMaxPlayers + 1);
 		constexpr int stackSize = ptrsBase + (sizeof(void*) * kMaxPlayers);
 
-		IncreaseFunctionStack<stackSize>(hook::get_pattern<char>("48 8B C4 48 89 58 ? 48 89 68 ? 48 89 70 ? 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 4C 8D B1"), { { 0x120, intSize } });
+		IncreaseFunctionStack<stackSize>("pending players", hook::get_pattern<char>("48 8B C4 48 89 58 ? 48 89 68 ? 48 89 70 ? 57 41 54 41 55 41 56 41 57 48 81 EC ? ? ? ? 4C 8D B1"), { { 0x120, intSize } });
 	}
 
 #if 0
@@ -1231,7 +1715,7 @@ static HookFunction hookFunction([]()
 		// 0x50: previous stack size
 		// 16: extra int[3] ontop of present int[2] allocation and stack alignment 
 		constexpr int stackSize = 0x50 + 16;
-		IncreaseFunctionStack<stackSize>(hook::get_pattern<char>("48 83 EC ? 0F 29 70 ? 33 ED 0F 29 78 ? 0F 57 FF", -0x10), {});
+		IncreaseFunctionStack<stackSize>("CTheScripts::_getClosestPlayer", hook::get_pattern<char>("48 83 EC ? 0F 29 70 ? 33 ED 0F 29 78 ? 0F 57 FF", -0x10), {});
 	}
 #endif
 
