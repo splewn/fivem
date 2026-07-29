@@ -33,8 +33,11 @@ constexpr size_t kBitsetArraySize = kMaxPlayers / kBitsSize;
 using PlayerBitset = uint32_t[kMaxPlayers][kBitsetArraySize];
 using ObjectBitset = uint32_t[kMaxObjects][kBitsetArraySize];
 
-// Bitset related to remote players in the clients scope.
-uint32_t g_remotePlayersInScope;
+// Word zero mirrors the native membership slot conceptually; the validated
+// high-index bridge writes only words one through three.
+using RemotePlayerMembershipStorage = std::array<uint32_t, kBitsetArraySize>;
+static RemotePlayerMembershipStorage g_remotePlayersInScope{};
+static_assert(std::tuple_size_v<RemotePlayerMembershipStorage> == 4);
 
 // Bitsets for Objects
 ObjectBitset g_netObjAcknowledgement;
@@ -210,6 +213,7 @@ static constexpr size_t kRemotePlayerBitsetOverwriteSize = 6;
 static constexpr size_t kRemotePlayerBitsetNativeUpdateSize = 24;
 static constexpr size_t kRemotePlayerBitsetFollowingInstructionSize = 7;
 static constexpr size_t kRemotePlayerBitsetStubSize = 46;
+static constexpr size_t kRemotePlayerMembershipStorageStubSize = 55;
 static constexpr size_t kRemotePlayerBitsetLowResumeOffset =
 	kRemotePlayerBitsetOverwriteSize;
 static constexpr size_t kRemotePlayerBitsetHighResumeOffset =
@@ -234,6 +238,7 @@ struct RemotePlayerBitsetHookPreflight
 {
 	uint8_t* target = nullptr;
 	uint8_t* trampoline = nullptr;
+	uint8_t* storageStub = nullptr;
 	uint8_t* lowResume = nullptr;
 	uint8_t* highResume = nullptr;
 	uintptr_t targetRva = std::numeric_limits<uintptr_t>::max();
@@ -243,6 +248,7 @@ struct RemotePlayerBitsetHookPreflight
 	std::array<uint8_t, kRemotePlayerBitsetOverwriteSize> originalBytes{};
 	std::array<uint8_t, kRemotePlayerBitsetOverwriteSize> replacementBytes{};
 	std::array<uint8_t, kRemotePlayerBitsetStubSize> trampolineBytes{};
+	std::array<uint8_t, kRemotePlayerMembershipStorageStubSize> storageStubBytes{};
 };
 
 static bool IsRemotePlayerBitsetExecutableProtection(DWORD protection)
@@ -259,6 +265,46 @@ static bool IsRemotePlayerBitsetExecutableProtection(DWORD protection)
 	return false;
 }
 
+static bool ValidateRemotePlayerMembershipWritableRange(
+	const void* address, size_t size)
+{
+	if (!address || size == 0)
+	{
+		return false;
+	}
+
+	const uintptr_t start = reinterpret_cast<uintptr_t>(address);
+	if (size > std::numeric_limits<uintptr_t>::max() - start)
+	{
+		return false;
+	}
+
+	MEMORY_BASIC_INFORMATION memoryInfo{};
+	if (VirtualQuery(address, &memoryInfo, sizeof(memoryInfo)) !=
+		sizeof(memoryInfo) || memoryInfo.State != MEM_COMMIT ||
+		(memoryInfo.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+	{
+		return false;
+	}
+
+	switch (memoryInfo.Protect & 0xFF)
+	{
+		case PAGE_READWRITE:
+		case PAGE_WRITECOPY:
+		case PAGE_EXECUTE_READWRITE:
+		case PAGE_EXECUTE_WRITECOPY:
+			break;
+		default:
+			return false;
+	}
+
+	const uintptr_t regionBase = reinterpret_cast<uintptr_t>(memoryInfo.BaseAddress);
+	if (memoryInfo.RegionSize > std::numeric_limits<uintptr_t>::max() - regionBase)
+	{
+		return false;
+	}
+	return start + size <= regionBase + memoryInfo.RegionSize;
+}
 static bool ValidateRemotePlayerBitsetExecutableRange(
 	const void* address, size_t size, uintptr_t* allocationBase)
 {
@@ -419,6 +465,91 @@ static const char* ValidateRemotePlayerBitsetNativeBlock(
 	return nullptr;
 }
 
+static std::array<uint8_t, kRemotePlayerMembershipStorageStubSize>
+BuildRemotePlayerMembershipStorageStub(uintptr_t storageAddress,
+	uintptr_t continuationAddress)
+{
+	std::array<uint8_t, kRemotePlayerMembershipStorageStubSize> code = {
+		0x9C,                               // pushfq
+		0x50,                               // push rax
+		0x51,                               // push rcx
+		0x52,                               // push rdx
+		0x81, 0xFA, 0x80, 0x00, 0x00, 0x00, // cmp edx, 128
+		0x73, 0x17,                         // jae skipUpdate
+		0x8B, 0xC2,                         // mov eax, edx
+		0xC1, 0xE8, 0x05,                   // shr eax, 5
+		0x83, 0xE2, 0x1F,                   // and edx, 1Fh
+		0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0, // mov rcx, storageAddress
+		0xF0, 0x0F, 0xAB, 0x14, 0x81,       // lock bts [rcx+rax*4], edx
+		0x5A,                               // skipUpdate: pop rdx
+		0x59,                               // pop rcx
+		0x58,                               // pop rax
+		0x9D,                               // popfq
+		0x50,                               // push rax
+		0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, continuationAddress
+		0x48, 0x87, 0x04, 0x24,             // xchg qword ptr [rsp], rax
+		0xC3                                // ret
+	};
+	memcpy(code.data() + 22, &storageAddress, sizeof(storageAddress));
+	memcpy(code.data() + 42, &continuationAddress,
+		sizeof(continuationAddress));
+	return code;
+}
+
+static const char* ValidateRemotePlayerMembershipStorageStub(
+	const std::array<uint8_t, kRemotePlayerMembershipStorageStubSize>& code,
+	uintptr_t storageAddress, uintptr_t continuationAddress)
+{
+	if (!storageAddress || storageAddress % alignof(uint32_t) != 0)
+	{
+		return "membership storage address is null or misaligned";
+	}
+	if (!continuationAddress)
+	{
+		return "membership storage continuation address is null";
+	}
+
+	static constexpr uint8_t kPrefixBytes[] = {
+		0x9C, 0x50, 0x51, 0x52,
+		0x81, 0xFA, 0x80, 0x00, 0x00, 0x00,
+		0x73, 0x17, 0x8B, 0xC2, 0xC1, 0xE8, 0x05,
+		0x83, 0xE2, 0x1F, 0x48, 0xB9
+	};
+	static constexpr uint8_t kControlBytes[] = {
+		0xF0, 0x0F, 0xAB, 0x14, 0x81,
+		0x5A, 0x59, 0x58, 0x9D, 0x50, 0x48, 0xB8
+	};
+	static constexpr uint8_t kSuffixBytes[] = {
+		0x48, 0x87, 0x04, 0x24, 0xC3
+	};
+	if (memcmp(code.data(), kPrefixBytes, sizeof(kPrefixBytes)) != 0 ||
+		memcmp(code.data() + 30, kControlBytes, sizeof(kControlBytes)) != 0 ||
+		memcmp(code.data() + 50, kSuffixBytes, sizeof(kSuffixBytes)) != 0)
+	{
+		return "membership storage stub control-flow bytes do not match";
+	}
+
+	uintptr_t embeddedStorage = 0;
+	uintptr_t embeddedContinuation = 0;
+	memcpy(&embeddedStorage, code.data() + 22, sizeof(embeddedStorage));
+	memcpy(&embeddedContinuation, code.data() + 42,
+		sizeof(embeddedContinuation));
+	if (embeddedStorage != storageAddress ||
+		embeddedContinuation != continuationAddress)
+	{
+		return "membership storage address or continuation was truncated";
+	}
+
+	static constexpr size_t kInstructionLengths[] = {
+		1, 1, 1, 1, 6, 2, 2, 3, 3, 10, 5, 1, 1, 1, 1, 1, 10, 4, 1
+	};
+	if (!HasRemotePlayerBitsetInstructionBoundaries(code.data(), code.size(),
+			kInstructionLengths))
+	{
+		return "membership storage stub instruction boundaries are invalid";
+	}
+	return nullptr;
+}
 static std::array<uint8_t, kRemotePlayerBitsetStubSize>
 BuildRemotePlayerBitsetTrampoline(uintptr_t lowResume, uintptr_t highResume)
 {
@@ -561,19 +692,24 @@ static void RefuseRemotePlayerBitsetHook(
 }
 
 static RemotePlayerBitsetHookPreflight PrepareRemotePlayerBitsetHook(
-	uint8_t* target, uint8_t* trampoline)
+	uint8_t* target, uint8_t* trampoline, uint8_t* storageStub)
 {
 	RemotePlayerBitsetHookPreflight preflight;
 	preflight.target = target;
 	preflight.trampoline = trampoline;
-	if (!target || !trampoline)
+	preflight.storageStub = storageStub;
+	if (!target || !trampoline || !storageStub)
 	{
-		preflight.refusalReason = "hook target or trampoline allocation is null";
+		preflight.refusalReason =
+			"hook target, trampoline, or storage stub allocation is null";
 		return preflight;
 	}
 
 	const uintptr_t targetAddress = reinterpret_cast<uintptr_t>(target);
 	const uintptr_t trampolineAddress = reinterpret_cast<uintptr_t>(trampoline);
+	const uintptr_t storageStubAddress = reinterpret_cast<uintptr_t>(storageStub);
+	const uintptr_t storageAddress = reinterpret_cast<uintptr_t>(
+		g_remotePlayersInScope.data());
 	uintptr_t lowResumeAddress = 0;
 	uintptr_t highResumeAddress = 0;
 	if (!CheckedAddRemotePlayerBitsetAddress(targetAddress,
@@ -637,27 +773,53 @@ static RemotePlayerBitsetHookPreflight PrepareRemotePlayerBitsetHook(
 	}
 
 	if (!ValidateRemotePlayerBitsetExecutableRange(trampoline,
-			kRemotePlayerBitsetStubSize, nullptr))
+			kRemotePlayerBitsetStubSize, nullptr) ||
+		!ValidateRemotePlayerBitsetExecutableRange(storageStub,
+			kRemotePlayerMembershipStorageStubSize, nullptr))
 	{
-		preflight.refusalReason = "trampoline destination is not executable memory";
+		preflight.refusalReason =
+			"trampoline or storage stub destination is not executable memory";
 		return preflight;
 	}
+	if (!ValidateRemotePlayerMembershipWritableRange(
+			g_remotePlayersInScope.data(), sizeof(g_remotePlayersInScope)))
+	{
+		preflight.refusalReason = "membership storage is not writable";
+		return preflight;
+	}
+
 	uintptr_t targetEnd = 0;
 	uintptr_t trampolineEnd = 0;
+	uintptr_t storageStubEnd = 0;
 	if (!CheckedAddRemotePlayerBitsetAddress(targetAddress,
 			kRemotePlayerBitsetOverwriteSize, &targetEnd) ||
 		!CheckedAddRemotePlayerBitsetAddress(trampolineAddress,
 			kRemotePlayerBitsetStubSize, &trampolineEnd) ||
-		(targetAddress < trampolineEnd && trampolineAddress < targetEnd))
+		!CheckedAddRemotePlayerBitsetAddress(storageStubAddress,
+			kRemotePlayerMembershipStorageStubSize, &storageStubEnd) ||
+		(targetAddress < trampolineEnd && trampolineAddress < targetEnd) ||
+		(targetAddress < storageStubEnd && storageStubAddress < targetEnd) ||
+		(trampolineAddress < storageStubEnd &&
+			storageStubAddress < trampolineEnd))
 	{
-		preflight.refusalReason = "target and trampoline ranges overlap or overflow";
+		preflight.refusalReason =
+			"target, trampoline, and storage stub ranges overlap or overflow";
+		return preflight;
+	}
+
+	preflight.storageStubBytes = BuildRemotePlayerMembershipStorageStub(
+		storageAddress, highResumeAddress);
+	preflight.refusalReason = ValidateRemotePlayerMembershipStorageStub(
+		preflight.storageStubBytes, storageAddress, highResumeAddress);
+	if (preflight.refusalReason)
+	{
 		return preflight;
 	}
 
 	preflight.trampolineBytes = BuildRemotePlayerBitsetTrampoline(
-		lowResumeAddress, highResumeAddress);
+		lowResumeAddress, storageStubAddress);
 	preflight.refusalReason = ValidateRemotePlayerBitsetTrampoline(
-		preflight.trampolineBytes, lowResumeAddress, highResumeAddress);
+		preflight.trampolineBytes, lowResumeAddress, storageStubAddress);
 	if (preflight.refusalReason)
 	{
 		return preflight;
@@ -682,7 +844,8 @@ static RemotePlayerBitsetHookPreflight PrepareRemotePlayerBitsetHook(
 
 static bool ApplyRemotePlayerBitsetHook(RemotePlayerBitsetHookPreflight& preflight)
 {
-	if (preflight.refusalReason || !preflight.target || !preflight.trampoline)
+	if (preflight.refusalReason || !preflight.target || !preflight.trampoline ||
+		!preflight.storageStub)
 	{
 		preflight.refusalReason = preflight.refusalReason ? preflight.refusalReason :
 			"validated hook state is incomplete";
@@ -697,9 +860,16 @@ static bool ApplyRemotePlayerBitsetHook(RemotePlayerBitsetHookPreflight& preflig
 			kRemotePlayerBitsetOverwriteSize) ||
 		ValidateRemotePlayerBitsetNativeBlock(preflight.lowResume,
 			kRemotePlayerBitsetNativeUpdateSize +
-			kRemotePlayerBitsetFollowingInstructionSize))
+			kRemotePlayerBitsetFollowingInstructionSize) ||
+		!ValidateRemotePlayerBitsetExecutableRange(preflight.storageStub,
+			kRemotePlayerMembershipStorageStubSize, nullptr) ||
+		!ValidateRemotePlayerMembershipWritableRange(
+			g_remotePlayersInScope.data(), sizeof(g_remotePlayersInScope)) ||
+		ValidateRemotePlayerMembershipStorageStub(preflight.storageStubBytes,
+			reinterpret_cast<uintptr_t>(g_remotePlayersInScope.data()),
+			reinterpret_cast<uintptr_t>(preflight.highResume)))
 	{
-		preflight.refusalReason = "validated instruction bytes changed before application";
+		preflight.refusalReason = "validated instruction bytes or storage state changed before application";
 		RefuseRemotePlayerBitsetHook(preflight);
 		return false;
 	}
@@ -715,13 +885,48 @@ static bool ApplyRemotePlayerBitsetHook(RemotePlayerBitsetHookPreflight& preflig
 
 	trace("Remote-player bitset hook preflight: label=%s targetRva=0x%llx "
 		"lowResumeRva=0x%llx highResumeRva=0x%llx overwritten=%zu "
-		"trampoline=%zu result=PASS\n", kRemotePlayerBitsetHookLabel,
+		"trampoline=%zu storageWords=%zu storageStub=%zu result=PASS\n",
+		kRemotePlayerBitsetHookLabel,
 		static_cast<unsigned long long>(preflight.targetRva),
 		static_cast<unsigned long long>(preflight.lowResumeRva),
 		static_cast<unsigned long long>(preflight.highResumeRva),
-		kRemotePlayerBitsetOverwriteSize, kRemotePlayerBitsetStubSize);
+		kRemotePlayerBitsetOverwriteSize, kRemotePlayerBitsetStubSize,
+		g_remotePlayersInScope.size(), kRemotePlayerMembershipStorageStubSize);
 
-	// Populate the inert trampoline first. The target cannot execute it until the
+	// Populate both inert stubs before the target can transfer control to either.
+	DWORD oldStorageStubProtection = 0;
+	if (!VirtualProtect(preflight.storageStub, preflight.storageStubBytes.size(),
+			PAGE_EXECUTE_READWRITE, &oldStorageStubProtection))
+	{
+		FatalError("Remote-player bitset hook application failed for %s at module "
+			"RVA 0x%llx: storage stub protection change failed",
+			kRemotePlayerBitsetHookLabel,
+			static_cast<unsigned long long>(preflight.targetRva));
+		return false;
+	}
+	memcpy(preflight.storageStub, preflight.storageStubBytes.data(),
+		preflight.storageStubBytes.size());
+	const BOOL storageStubCacheFlushed = FlushInstructionCache(GetCurrentProcess(),
+		preflight.storageStub, preflight.storageStubBytes.size());
+	DWORD ignoredProtection = 0;
+	const BOOL storageStubProtectionRestored = VirtualProtect(preflight.storageStub,
+		preflight.storageStubBytes.size(), oldStorageStubProtection,
+		&ignoredProtection);
+	const bool storageStubVerified = memcmp(preflight.storageStub,
+		preflight.storageStubBytes.data(), preflight.storageStubBytes.size()) == 0;
+	if (!storageStubCacheFlushed || !storageStubProtectionRestored ||
+		!storageStubVerified)
+	{
+		FatalError("Remote-player bitset hook application failed for %s at module "
+			"RVA 0x%llx (storageStubCache=%s storageStubProtection=%s "
+			"storageStubBytes=%s)", kRemotePlayerBitsetHookLabel,
+			static_cast<unsigned long long>(preflight.targetRva),
+			storageStubCacheFlushed ? "flushed" : "failed",
+			storageStubProtectionRestored ? "restored" : "failed",
+			storageStubVerified ? "verified" : "mismatch");
+		return false;
+	}
+	// Populate the inert trampoline next. The target cannot execute it until the
 	// final six-byte patch is applied.
 	DWORD oldTrampolineProtection = 0;
 	if (!VirtualProtect(preflight.trampoline, preflight.trampolineBytes.size(),
@@ -737,7 +942,7 @@ static bool ApplyRemotePlayerBitsetHook(RemotePlayerBitsetHookPreflight& preflig
 		preflight.trampolineBytes.size());
 	const BOOL trampolineCacheFlushed = FlushInstructionCache(GetCurrentProcess(),
 		preflight.trampoline, preflight.trampolineBytes.size());
-	DWORD ignoredProtection = 0;
+	ignoredProtection = 0;
 	const BOOL trampolineProtectionRestored = VirtualProtect(preflight.trampoline,
 		preflight.trampolineBytes.size(), oldTrampolineProtection, &ignoredProtection);
 	const bool trampolineVerified = memcmp(preflight.trampoline,
@@ -1387,6 +1592,162 @@ static uint8_t* AllocateRemotePlayerBitsetExecutableFixture(
 	return memory;
 }
 
+struct RemotePlayerMembershipStorageFixtureEntry : jitasm::Frontend
+{
+	uintptr_t targetAddress = 0;
+
+	void Init(uintptr_t target)
+	{
+		targetAddress = target;
+	}
+
+	virtual void InternalMain() override
+	{
+		// Signature: void(uint32_t index). The bridge contract receives the index in EDX.
+		mov(edx, ecx);
+		push(rax);
+		mov(rax, targetAddress);
+		xchg(qword_ptr[rsp], rax);
+		ret();
+	}
+};
+
+struct RemotePlayerMembershipStorageFixtureContinuation : jitasm::Frontend
+{
+	virtual void InternalMain() override
+	{
+		ret();
+	}
+};
+
+struct alignas(16) RemotePlayerMembershipStorageFixtureBlock
+{
+	uint64_t lowCanary = 0;
+	RemotePlayerMembershipStorage words{};
+	uint64_t highCanary = 0;
+};
+
+static void RunRemotePlayerMembershipStorageFixtures()
+{
+	static constexpr uint64_t kLowCanary = 0x13579BDF2468ACE0;
+	static constexpr uint64_t kHighCanary = 0x0ECA8642FDB97531;
+	RemotePlayerMembershipStorageFixtureBlock fixtureStorage{};
+	static RemotePlayerMembershipStorageFixtureContinuation continuation;
+	const uintptr_t continuationAddress =
+		reinterpret_cast<uintptr_t>(continuation.GetCode());
+	const uintptr_t storageAddress =
+		reinterpret_cast<uintptr_t>(fixtureStorage.words.data());
+	const auto storageStubBytes = BuildRemotePlayerMembershipStorageStub(
+		storageAddress, continuationAddress);
+	const char* refusal = ValidateRemotePlayerMembershipStorageStub(
+		storageStubBytes, storageAddress, continuationAddress);
+	if (refusal)
+	{
+		FatalError("Remote-player membership storage fixture setup failed for %s: %s",
+			kRemotePlayerBitsetHookLabel, refusal);
+		return;
+	}
+
+	auto storageStub = AllocateRemotePlayerBitsetExecutableFixture(
+		storageStubBytes.data(), storageStubBytes.size());
+	if (!storageStub)
+	{
+		FatalError("Remote-player membership storage fixture setup failed for %s: "
+			"executable allocation failed", kRemotePlayerBitsetHookLabel);
+		return;
+	}
+
+	static RemotePlayerMembershipStorageFixtureEntry entry;
+	entry.Init(reinterpret_cast<uintptr_t>(storageStub));
+	using FixtureFunction = void(*)(uint32_t);
+	const auto fixtureFunction = reinterpret_cast<FixtureFunction>(entry.GetCode());
+	const auto productionStorageBefore = g_remotePlayersInScope;
+
+	for (uint32_t index : { 0u, 31u, 32u, 63u, 64u, 95u, 96u, 127u })
+	{
+		fixtureStorage.lowCanary = kLowCanary;
+		fixtureStorage.words.fill(0);
+		fixtureStorage.highCanary = kHighCanary;
+		fixtureFunction(index);
+
+		const size_t targetWord = index / kBitsSize;
+		const uint32_t bit = index % kBitsSize;
+		const uint32_t mask = uint32_t(1) << bit;
+		RemotePlayerMembershipStorage expected{};
+		expected[targetWord] = mask;
+		bool neighborsUnchanged = true;
+		for (size_t word = 0; word < fixtureStorage.words.size(); ++word)
+		{
+			if (word != targetWord && fixtureStorage.words[word] != 0)
+			{
+				neighborsUnchanged = false;
+			}
+		}
+		const bool targetCorrect = fixtureStorage.words[targetWord] == mask;
+		const bool nativeContract = index < kOriginalPlayers ?
+			fixtureStorage.words[0] == mask : fixtureStorage.words[0] == 0;
+		const bool canaries = fixtureStorage.lowCanary == kLowCanary &&
+			fixtureStorage.highCanary == kHighCanary;
+		const bool passed = fixtureStorage.words == expected && targetCorrect &&
+			neighborsUnchanged && nativeContract && canaries;
+		trace("Remote-player membership storage fixture: label=%s index=%u "
+			"accepted=true targetWord=%zu bit=%u mask=0x%08x nativeWord=0x%08x "
+			"target=%s neighbors=%s nativeContract=%s canaries=%s result=%s\n",
+			kRemotePlayerBitsetHookLabel, index, targetWord, bit, mask,
+			fixtureStorage.words[0], RemotePlayerBitsetFixtureCheck(targetCorrect),
+			RemotePlayerBitsetFixtureCheck(neighborsUnchanged),
+			RemotePlayerBitsetFixtureCheck(nativeContract),
+			RemotePlayerBitsetFixtureCheck(canaries),
+			RemotePlayerBitsetFixtureCheck(passed));
+		if (!passed)
+		{
+			VirtualFree(storageStub, 0, MEM_RELEASE);
+			FatalError("Remote-player membership storage fixture failed for %s at "
+				"index %u", kRemotePlayerBitsetHookLabel, index);
+			return;
+		}
+	}
+
+	for (uint32_t index : { 128u, 255u })
+	{
+		fixtureStorage.lowCanary = kLowCanary;
+		fixtureStorage.words.fill(0);
+		fixtureStorage.highCanary = kHighCanary;
+		fixtureFunction(index);
+		const bool storageUnchanged = std::all_of(fixtureStorage.words.begin(),
+			fixtureStorage.words.end(), [](uint32_t word) { return word == 0; });
+		const bool canaries = fixtureStorage.lowCanary == kLowCanary &&
+			fixtureStorage.highCanary == kHighCanary;
+		const bool passed = storageUnchanged && canaries;
+		trace("Remote-player membership storage fixture: label=%s index=%u "
+			"accepted=false reason=index-out-of-range storageUnchanged=%s "
+			"canaries=%s result=%s\n", kRemotePlayerBitsetHookLabel, index,
+			RemotePlayerBitsetFixtureCheck(storageUnchanged),
+			RemotePlayerBitsetFixtureCheck(canaries),
+			RemotePlayerBitsetFixtureCheck(passed));
+		if (!passed)
+		{
+			VirtualFree(storageStub, 0, MEM_RELEASE);
+			FatalError("Remote-player membership storage out-of-range fixture failed "
+				"for %s at index %u", kRemotePlayerBitsetHookLabel, index);
+			return;
+		}
+	}
+
+	const bool productionStorageUnchanged =
+		g_remotePlayersInScope == productionStorageBefore;
+	trace("Remote-player membership storage fixture summary: label=%s "
+		"productionStorageUnchanged=%s result=%s\n",
+		kRemotePlayerBitsetHookLabel,
+		RemotePlayerBitsetFixtureCheck(productionStorageUnchanged),
+		RemotePlayerBitsetFixtureCheck(productionStorageUnchanged));
+	VirtualFree(storageStub, 0, MEM_RELEASE);
+	if (!productionStorageUnchanged)
+	{
+		FatalError("Remote-player membership storage fixture modified production "
+			"storage for %s", kRemotePlayerBitsetHookLabel);
+	}
+}
 static void RunRemotePlayerBitsetNegativeFixture()
 {
 	std::array<uint8_t, kRemotePlayerBitsetOverwriteSize> mutated{};
@@ -1741,8 +2102,10 @@ static bool InstallRemotePlayerBitsetHook()
 
 	auto trampoline = static_cast<uint8_t*>(
 		hook::AllocateStubMemory(kRemotePlayerBitsetStubSize));
+	auto storageStub = static_cast<uint8_t*>(
+		hook::AllocateStubMemory(kRemotePlayerMembershipStorageStubSize));
 	auto preflight = PrepareRemotePlayerBitsetHook(
-		reinterpret_cast<uint8_t*>(targetAddress), trampoline);
+		reinterpret_cast<uint8_t*>(targetAddress), trampoline, storageStub);
 	if (preflight.refusalReason)
 	{
 		RefuseRemotePlayerBitsetHook(preflight);
@@ -1753,6 +2116,7 @@ static bool InstallRemotePlayerBitsetHook()
 	// Refusal is proven before any fixture or production executable bytes are written.
 	RunRemotePlayerBitsetNegativeFixture();
 	RunRemotePlayerBitsetExecutableFixtures();
+	RunRemotePlayerMembershipStorageFixtures();
 #endif
 
 	return ApplyRemotePlayerBitsetHook(preflight);
