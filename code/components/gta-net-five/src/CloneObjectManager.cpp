@@ -5,6 +5,7 @@
 #include <netObjectMgr.h>
 
 #include <MinHook.h>
+#include <Error.h>
 
 #include <ICoreGameInit.h>
 #include <NetLibrary.h>
@@ -217,11 +218,145 @@ static void netObjectMgrBase__ForAllObjects(rage::netObjectMgr* manager, ObjectC
 }
 
 using FilterObjectCB = bool(__fastcall*)(void*);
-static uint32_t (*g_orig_netObjectMgrBase__GetObjectFilteredCount)(rage::netObjectMgr*, FilterObjectCB);
+using GetObjectFilteredCountFn = uint32_t(*)(rage::netObjectMgr*, FilterObjectCB);
+using CreateHookFn = MH_STATUS(WINAPI*)(LPVOID, LPVOID, LPVOID*);
+
+static constexpr char kGetObjectFilteredCountHookLabel[] = "rdr3.clone-object-manager.filtered-count";
+static GetObjectFilteredCountFn g_orig_netObjectMgrBase__GetObjectFilteredCount;
+static uint32_t netObjectMgrBase__GetObjectFilteredCount(rage::netObjectMgr* manager, FilterObjectCB cb);
+
+static bool IsExecutableCodePointer(const void* address, uintptr_t* moduleRva = nullptr)
+{
+	if (!address)
+	{
+		return false;
+	}
+
+	MEMORY_BASIC_INFORMATION memoryInfo{};
+	if (VirtualQuery(address, &memoryInfo, sizeof(memoryInfo)) != sizeof(memoryInfo) ||
+		memoryInfo.State != MEM_COMMIT ||
+		(memoryInfo.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+	{
+		return false;
+	}
+
+	switch (memoryInfo.Protect & 0xFF)
+	{
+		case PAGE_EXECUTE:
+		case PAGE_EXECUTE_READ:
+		case PAGE_EXECUTE_READWRITE:
+		case PAGE_EXECUTE_WRITECOPY:
+			break;
+		default:
+			return false;
+	}
+
+	if (moduleRva)
+	{
+		const uintptr_t pointerAddress = reinterpret_cast<uintptr_t>(address);
+		const uintptr_t allocationBase = reinterpret_cast<uintptr_t>(memoryInfo.AllocationBase);
+		if (pointerAddress < allocationBase)
+		{
+			return false;
+		}
+
+		*moduleRva = pointerAddress - allocationBase;
+	}
+
+	return true;
+}
+
+static MH_STATUS CreateGetObjectFilteredCountHook(
+	CreateHookFn createHook,
+	void* target,
+	GetObjectFilteredCountFn detour,
+	GetObjectFilteredCountFn& original)
+{
+	original = nullptr;
+	return createHook(target, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original));
+}
+
+#ifdef _DEBUG
+struct GetObjectFilteredCountHookFixtureState
+{
+	void** outputStorage;
+	void* trampoline;
+};
+
+static GetObjectFilteredCountHookFixtureState g_getObjectFilteredCountHookFixture;
+
+static uint32_t GetObjectFilteredCountHookFixtureOriginal(rage::netObjectMgr*, FilterObjectCB)
+{
+	return 0;
+}
+
+static MH_STATUS WINAPI GetObjectFilteredCountHookFixtureCreateHook(LPVOID, LPVOID, LPVOID* original)
+{
+	g_getObjectFilteredCountHookFixture.outputStorage = original;
+	if (original)
+	{
+		*original = g_getObjectFilteredCountHookFixture.trampoline;
+	}
+
+	return MH_OK;
+}
+
+static void RunGetObjectFilteredCountHookContractFixture()
+{
+	g_getObjectFilteredCountHookFixture = {
+		nullptr,
+		reinterpret_cast<void*>(&GetObjectFilteredCountHookFixtureOriginal)
+	};
+
+	GetObjectFilteredCountFn capturedOriginal = nullptr;
+	const MH_STATUS correctStatus = CreateGetObjectFilteredCountHook(
+		&GetObjectFilteredCountHookFixtureCreateHook,
+		reinterpret_cast<void*>(&GetObjectFilteredCountHookFixtureOriginal),
+		&netObjectMgrBase__GetObjectFilteredCount,
+		capturedOriginal);
+
+	const bool addressFormPopulatedStorage =
+		correctStatus == MH_OK &&
+		g_getObjectFilteredCountHookFixture.outputStorage == reinterpret_cast<void**>(&capturedOriginal) &&
+		capturedOriginal == &GetObjectFilteredCountHookFixtureOriginal;
+
+	GetObjectFilteredCountFn functionValueFormStorage = nullptr;
+	g_getObjectFilteredCountHookFixture.outputStorage = reinterpret_cast<void**>(1);
+	const MH_STATUS functionValueStatus = GetObjectFilteredCountHookFixtureCreateHook(
+		reinterpret_cast<void*>(&GetObjectFilteredCountHookFixtureOriginal),
+		reinterpret_cast<void*>(&netObjectMgrBase__GetObjectFilteredCount),
+		reinterpret_cast<void**>(functionValueFormStorage));
+	const bool functionValueFormDidNotPopulateStorage =
+		functionValueStatus == MH_OK &&
+		g_getObjectFilteredCountHookFixture.outputStorage == nullptr &&
+		functionValueFormStorage == nullptr;
+
+	if (!addressFormPopulatedStorage || !functionValueFormDidNotPopulateStorage)
+	{
+		FatalError("CloneObjectManager hook fixture failed for %s: addressFormPopulatedStorage=%s "
+			"functionValueFormDidNotPopulateStorage=%s",
+			kGetObjectFilteredCountHookLabel,
+			addressFormPopulatedStorage ? "true" : "false",
+			functionValueFormDidNotPopulateStorage ? "true" : "false");
+		return;
+	}
+
+	trace("CloneObjectManager hook fixture: label=%s addressFormPopulatedStorage=true "
+		"functionValueFormDidNotPopulateStorage=true result=passed\n",
+		kGetObjectFilteredCountHookLabel);
+}
+#endif
 static uint32_t netObjectMgrBase__GetObjectFilteredCount(rage::netObjectMgr* manager, FilterObjectCB cb)
 {
 	if (!icgi->OneSyncEnabled)
 	{
+		if (!g_orig_netObjectMgrBase__GetObjectFilteredCount)
+		{
+			FatalError("CloneObjectManager hook refused for %s: original trampoline is null before non-OneSync dispatch",
+				kGetObjectFilteredCountHookLabel);
+			return 0;
+		}
+
 		return g_orig_netObjectMgrBase__GetObjectFilteredCount(manager, cb);
 	}
 
@@ -292,7 +427,46 @@ static HookFunction hookFunction([]()
 	MH_CreateHook(hook::get_pattern("45 8A F0 0F B7 F2 E8 ? ? ? ? 33 DB 38", -0x24), netObjectMgrBase__GetNetworkObject, (void**)&g_orig_netObjectMgrBase__GetNetworkObject);
 
 	// Remove dependency on NetworkObjectMgrBase::m_playerObjects
-	MH_CreateHook(hook::get_pattern("49 8B CE 4C 8B FA 33 F6", -37), netObjectMgrBase__GetObjectFilteredCount, (void**)g_orig_netObjectMgrBase__GetObjectFilteredCount);
+	auto getObjectFilteredCountTarget = hook::pattern("49 8B CE 4C 8B FA 33 F6").count(1).get(0).get<void>(-37);
+	uintptr_t getObjectFilteredCountTargetRva = 0;
+	if (!IsExecutableCodePointer(getObjectFilteredCountTarget, &getObjectFilteredCountTargetRva))
+	{
+		FatalError("CloneObjectManager hook refused for %s: target is not a committed executable address",
+			kGetObjectFilteredCountHookLabel);
+		return;
+	}
+
+#ifdef _DEBUG
+	RunGetObjectFilteredCountHookContractFixture();
+#endif
+
+	const MH_STATUS getObjectFilteredCountHookStatus = CreateGetObjectFilteredCountHook(
+		&MH_CreateHook,
+		getObjectFilteredCountTarget,
+		&netObjectMgrBase__GetObjectFilteredCount,
+		g_orig_netObjectMgrBase__GetObjectFilteredCount);
+	if (getObjectFilteredCountHookStatus != MH_OK)
+	{
+		FatalError("CloneObjectManager hook refused for %s at module RVA 0x%llx: MH_CreateHook failed (%s, %d)",
+			kGetObjectFilteredCountHookLabel,
+			static_cast<unsigned long long>(getObjectFilteredCountTargetRva),
+			MH_StatusToString(getObjectFilteredCountHookStatus),
+			static_cast<int>(getObjectFilteredCountHookStatus));
+		return;
+	}
+
+	if (!IsExecutableCodePointer(reinterpret_cast<void*>(g_orig_netObjectMgrBase__GetObjectFilteredCount)))
+	{
+		FatalError("CloneObjectManager hook refused for %s at module RVA 0x%llx: "
+			"MH_CreateHook returned an invalid original trampoline",
+			kGetObjectFilteredCountHookLabel,
+			static_cast<unsigned long long>(getObjectFilteredCountTargetRva));
+		return;
+	}
+
+	trace("CloneObjectManager hook preflight: label=%s targetRva=0x%llx originalTrampoline=valid result=installed\n",
+		kGetObjectFilteredCountHookLabel,
+		static_cast<unsigned long long>(getObjectFilteredCountTargetRva));
 	MH_CreateHook(hook::get_pattern("0F 84 ? ? ? ? 48 8B 80 ? ? ? ? 80 78 ? ? 72 ? BA", -50), netObjectMgrBase__ForAllLocalObjects, (void**)&g_orig_netObjectMgrBase__ForAllLocalObjects);
 	// Replace ForAllObjects to support extended local player physical index
 	MH_CreateHook(hook::get_pattern("E8 ? ? ? ? 44 8A 0D ? ? ? ? 48 8B 3D", -0x44), netObjectMgrBase__ForAllObjects, (void**)&g_orig_netObjectMgrBase__ForAllObjects);
