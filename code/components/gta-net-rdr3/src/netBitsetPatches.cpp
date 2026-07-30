@@ -23,7 +23,23 @@
 
 static const uint8_t kOriginalPlayers = 32;
 static const uint8_t kMaxPlayers = 128;
-static const uint16_t kMaxObjects = std::numeric_limits<uint16_t>::max();
+static const size_t kMaxObjects = 65536;
+static constexpr uint16_t kInvalidObjectId = 0xFFFF;
+
+inline bool IsValidObjectId(uint16_t objectId)
+{
+	return objectId < 65535;
+}
+
+inline bool GetValidObjectId(rage::netObject* object, uint16_t& outObjectId)
+{
+	if (!object)
+	{
+		return false;
+	}
+	outObjectId = object->GetObjectId();
+	return IsValidObjectId(outObjectId);
+}
 
 extern ICoreGameInit* icgi;
 
@@ -50,7 +66,11 @@ rage::atPlayerBitsets g_physicalPlayers;
 
 void ClearNetObject(rage::netObject* object)
 {
-	uint16_t objectId = object->GetObjectId();
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
+	{
+		return;
+	}
 	memset(g_netObjAcknowledgement[objectId], 0, sizeof(g_netObjAcknowledgement[objectId]));
 	memset(g_netObjScopeState[objectId], 0, sizeof(g_netObjScopeState[objectId]));
 	memset(g_netObjPlayerTargetting[objectId], 0, sizeof(g_netObjPlayerTargetting[objectId]));
@@ -59,7 +79,11 @@ void ClearNetObject(rage::netObject* object)
 // Initialize bitsets to match base game behaviour
 void SetupNetObject(rage::netObject* object)
 {
-	uint16_t objectId = object->GetObjectId();
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
+	{
+		return;
+	}
 
 	// The game sets every bit in the bitflag to 1 for ped targetting.
 	for (int i = 0; i < kBitsetArraySize; i++)
@@ -72,22 +96,32 @@ void SetupNetObject(rage::netObject* object)
 static bool (*g_origNetobjIsPlayerAcknowledged)(rage::netObject*, CNetGamePlayer*);
 static bool netObject__IsPlayerAcknowledged(rage::netObject* object, CNetGamePlayer* player)
 {
+	if (!object || !player)
+	{
+		return false;
+	}
+
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
+	{
+		return false;
+	}
+
 	uint8_t physicalIndex = player->physicalPlayerIndex();
 	if (!icgi->OneSyncEnabled || physicalIndex < 32)
 	{
-		bool result = g_origNetobjIsPlayerAcknowledged(object, player);
-		return result;
+		return g_origNetobjIsPlayerAcknowledged ? g_origNetobjIsPlayerAcknowledged(object, player) : false;
+	}
+
+	if (physicalIndex >= kMaxPlayers)
+	{
+		return false;
 	}
 
 	int index = (physicalIndex / 32) - 1;
 	int bit = physicalIndex % 32;
 
-	if (physicalIndex > kMaxPlayers)
-	{
-		return false;
-	}
-
-	uint32_t bitset = g_netObjAcknowledgement[object->GetObjectId()][index];
+	uint32_t bitset = g_netObjAcknowledgement[objectId][index];
 
 	return (bitset >> bit) & 1;
 }
@@ -95,42 +129,64 @@ static bool netObject__IsPlayerAcknowledged(rage::netObject* object, CNetGamePla
 static uint32_t (*g_origNetObjectSetPlayerAcknowledged)(rage::netObject*, CNetGamePlayer*, bool);
 static uint32_t netObject__setPlayerAcknowledged(rage::netObject* object, CNetGamePlayer* player, bool state)
 {
+	if (!object || !player)
+	{
+		return 0;
+	}
+
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
+	{
+		return 0;
+	}
+
 	uint8_t physicalIndex = player->physicalPlayerIndex();
 
 	// Allow non-onesync and index 31 to behave as intended
 	if (!icgi->OneSyncEnabled || physicalIndex < 0x20)
 	{
-		return g_origNetObjectSetPlayerAcknowledged(object, player, state);
+		return g_origNetObjectSetPlayerAcknowledged ? g_origNetObjectSetPlayerAcknowledged(object, player, state) : 0;
+	}
+
+	if (physicalIndex >= kMaxPlayers)
+	{
+		return 0;
 	}
 
 	int index = (physicalIndex / kBitsSize) - 1;
 	int bit = physicalIndex % kBitsSize;
 
-	if (physicalIndex > kMaxPlayers)
-	{
-		return false;
-	}
-
 	if (state)
 	{
-		g_netObjAcknowledgement[object->GetObjectId()][index] |= (1 << bit);
+		g_netObjAcknowledgement[objectId][index] |= (1 << bit);
 	}
 	else
 	{
-		g_netObjAcknowledgement[object->GetObjectId()][index] &= ~(1 << bit);
+		g_netObjAcknowledgement[objectId][index] &= ~(1 << bit);
 	}
 
-	return g_netObjAcknowledgement[object->GetObjectId()][index];
+	return g_netObjAcknowledgement[objectId][index];
 }
 
 // netObject Pending removal, we can stub this in onesync
 static uint32_t (*g_origSetPendingRemovalByPlayer)(rage::netObject*, CNetGamePlayer*, uint8_t);
 static uint32_t netObject__setPendingRemovalByPlayer(rage::netObject* object, CNetGamePlayer* player, uint8_t newState)
 {
+	if (!object || !player)
+	{
+		return 0;
+	}
+
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
+	{
+		return 0;
+	}
+
 	uint8_t physicalIndex = player->physicalPlayerIndex();
 	if (!icgi->OneSyncEnabled || physicalIndex < 0x20)
 	{
-		return g_origSetPendingRemovalByPlayer(object, player, newState);
+		return g_origSetPendingRemovalByPlayer ? g_origSetPendingRemovalByPlayer(object, player, newState) : 0;
 	}
 
 	return 0;
@@ -139,11 +195,22 @@ static uint32_t netObject__setPendingRemovalByPlayer(rage::netObject* object, CN
 static bool (*g_origIsPendingRemovalByPlayer)(rage::netObject*, CNetGamePlayer*);
 static bool netObject__isPendingRemovalByPlayer(rage::netObject* object, CNetGamePlayer* player)
 {
+	if (!object || !player)
+	{
+		return false;
+	}
+
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
+	{
+		return false;
+	}
+
 	uint8_t physicalIndex = player->physicalPlayerIndex();
 	// Allow non-onesync and index 31 to behave as intended
 	if (!icgi->OneSyncEnabled || physicalIndex < 0x20)
 	{
-		return g_origIsPendingRemovalByPlayer(object, player);
+		return g_origIsPendingRemovalByPlayer ? g_origIsPendingRemovalByPlayer(object, player) : false;
 	}
 
 	// Onesync doesn't care about the result
@@ -154,45 +221,69 @@ static bool netObject__isPendingRemovalByPlayer(rage::netObject* object, CNetGam
 static bool (*g_origSetCanBeTargetted)(rage::netObject*, uint8_t, bool);
 static bool netObject__setCanBeTargetted(rage::netObject* object, uint8_t physicalIndex, bool state)
 {
+	if (!object)
+	{
+		return false;
+	}
+
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
+	{
+		return false;
+	}
+
 	if (!icgi->OneSyncEnabled || physicalIndex < 0x20)
 	{
-		return g_origSetCanBeTargetted(object, physicalIndex, state);
+		return g_origSetCanBeTargetted ? g_origSetCanBeTargetted(object, physicalIndex, state) : false;
+	}
+
+	if (physicalIndex >= kMaxPlayers)
+	{
+		return false;
 	}
 
 	int index = (physicalIndex / kBitsSize) - 1;
 	int bit = physicalIndex % kBitsSize;
 
-	if (physicalIndex > kMaxPlayers)
-	{
-		return false;
-	}
-
 	if (state)
 	{
-		g_netObjPlayerTargetting[object->GetObjectId()][index] |= (1 << bit);
+		g_netObjPlayerTargetting[objectId][index] |= (1 << bit);
 	}
 	else
 	{
-		g_netObjPlayerTargetting[object->GetObjectId()][index] &= ~(1 << bit);
+		g_netObjPlayerTargetting[objectId][index] &= ~(1 << bit);
 	}
+
+	return true;
 }
 
 static bool (*g_origCanBeTargetted)(rage::netObject*, uint8_t);
 static bool netObject__canBeTargetted(rage::netObject* object, uint8_t physicalIndex)
 {
-	if (!icgi->OneSyncEnabled || physicalIndex < 0x20)
+	if (!object)
 	{
-		return g_origCanBeTargetted(object, physicalIndex);
+		return false;
 	}
 
-	if (physicalIndex > kMaxPlayers)
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
+	{
+		return false;
+	}
+
+	if (!icgi->OneSyncEnabled || physicalIndex < 0x20)
+	{
+		return g_origCanBeTargetted ? g_origCanBeTargetted(object, physicalIndex) : false;
+	}
+
+	if (physicalIndex >= kMaxPlayers)
 	{
 		return false;
 	}
 
 	int index = (physicalIndex / 32) - 1;
 	int bit = physicalIndex % 32;
-	uint32_t bitset = g_netObjPlayerTargetting[object->GetObjectId()][index];
+	uint32_t bitset = g_netObjPlayerTargetting[objectId][index];
 	return (bitset >> bit) & 1;
 }
 
@@ -200,6 +291,12 @@ static uint32_t (*g_netObject__setScopeState)(rage::netObject*, CNetGamePlayer*)
 static uint32_t netObject__setScopeState(rage::netObject* object, CNetGamePlayer* player)
 {
 	if (!object || !player)
+	{
+		return 0;
+	}
+
+	uint16_t objectId = 0;
+	if (!GetValidObjectId(object, objectId))
 	{
 		return 0;
 	}
@@ -219,7 +316,6 @@ static uint32_t netObject__setScopeState(rage::netObject* object, CNetGamePlayer
 		return 0;
 	}
 
-	const uint16_t objectId = object->GetObjectId();
 	const uint32_t index = (physicalIndex / kBitsSize) - 1;
 	const uint32_t bit = physicalIndex % kBitsSize;
 
@@ -1947,6 +2043,69 @@ static void RunNetObjectScopeStateFixtures()
 
 	g_netObject__setScopeState = origNativeFunc;
 }
+
+static void RunObjectIdSafetyFixtures()
+{
+	ScopeStateFixtureObject validObj0{};
+	validObj0.syncData.objectId = 0;
+	ScopeStateFixtureObject validObj1{};
+	validObj1.syncData.objectId = 1;
+	ScopeStateFixtureObject validObjMax{};
+	validObjMax.syncData.objectId = 65534;
+
+	ScopeStateFixtureObject invalidObj{};
+	invalidObj.syncData.objectId = 65535; // 0xFFFF
+
+	ScopeStateFixturePlayer testPlayer{};
+	testPlayer.physicalIndex = 35; // High physical index
+
+	// 1. Verify invalid object ID 65535 performs no writes in ClearNetObject / SetupNetObject
+	ClearNetObject(invalidObj.AsObject());
+	SetupNetObject(invalidObj.AsObject());
+
+	// 2. Verify invalid object ID 65535 is safely rejected by setScopeState
+	const uint32_t scopeResult = netObject__setScopeState(invalidObj.AsObject(), testPlayer.AsPlayer());
+	const bool scopeRejected = (scopeResult == 0);
+
+	// 3. Verify invalid object ID 65535 is safely rejected by ACK and Targeting helpers
+	const bool ackSetResult = netObject__setPlayerAcknowledged(invalidObj.AsObject(), testPlayer.AsPlayer(), true);
+	const bool ackIsResult = netObject__IsPlayerAcknowledged(invalidObj.AsObject(), testPlayer.AsPlayer());
+	const bool targetSetResult = netObject__setCanBeTargetted(invalidObj.AsObject(), 35, true);
+	const bool targetCanResult = netObject__canBeTargetted(invalidObj.AsObject(), 35);
+
+	const bool ackRejected = (!ackSetResult && !ackIsResult);
+	const bool targetRejected = (!targetSetResult && !targetCanResult);
+
+	// 4. Verify valid boundary object IDs 0, 1, 65534 function correctly
+	ClearNetObject(validObj0.AsObject());
+	ClearNetObject(validObj1.AsObject());
+	ClearNetObject(validObjMax.AsObject());
+
+	const uint32_t scopeVal0 = netObject__setScopeState(validObj0.AsObject(), testPlayer.AsPlayer());
+	const uint32_t scopeValMax = netObject__setScopeState(validObjMax.AsObject(), testPlayer.AsPlayer());
+
+	const bool scopeVal0Ok = (scopeVal0 != 0) && (g_netObjScopeState[0][0] != 0);
+	const bool scopeValMaxOk = (scopeValMax != 0) && (g_netObjScopeState[65534][0] != 0);
+
+	const bool passed = scopeRejected && ackRejected && targetRejected && scopeVal0Ok && scopeValMaxOk;
+
+	trace("ObjectId safety fixture: scopeRejected=%s ackRejected=%s targetRejected=%s scopeVal0Ok=%s scopeValMaxOk=%s passed=%s\n",
+		RemotePlayerBitsetFixtureCheck(scopeRejected),
+		RemotePlayerBitsetFixtureCheck(ackRejected),
+		RemotePlayerBitsetFixtureCheck(targetRejected),
+		RemotePlayerBitsetFixtureCheck(scopeVal0Ok),
+		RemotePlayerBitsetFixtureCheck(scopeValMaxOk),
+		RemotePlayerBitsetFixtureCheck(passed));
+
+	if (!passed)
+	{
+		FatalError("ObjectId safety fixture failed");
+		return;
+	}
+
+	ClearNetObject(validObj0.AsObject());
+	ClearNetObject(validObjMax.AsObject());
+}
 #endif
 static void RunRemotePlayerBitsetNegativeFixture()
 {
@@ -2305,7 +2464,7 @@ static bool InstallRemotePlayerBitsetHook()
 	auto storageStub = static_cast<uint8_t*>(
 		hook::AllocateStubMemory(kRemotePlayerMembershipStorageStubSize));
 	auto preflight = PrepareRemotePlayerBitsetHook(
-		reinterpret_cast<uint8_t*>(targetAddress), trampoline, storageStub);
+			reinterpret_cast<uint8_t*>(targetAddress), trampoline, storageStub);
 	if (preflight.refusalReason)
 	{
 		RefuseRemotePlayerBitsetHook(preflight);
@@ -2318,6 +2477,7 @@ static bool InstallRemotePlayerBitsetHook()
 	RunRemotePlayerBitsetExecutableFixtures();
 	RunRemotePlayerMembershipStorageFixtures();
 	RunNetObjectScopeStateFixtures();
+	RunObjectIdSafetyFixtures();
 #endif
 
 	return ApplyRemotePlayerBitsetHook(preflight);
