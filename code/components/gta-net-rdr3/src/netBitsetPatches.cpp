@@ -2282,6 +2282,132 @@ static void RunObjectAckAndTargetingFixtures()
 		return;
 	}
 }
+
+static void RunAtPlayerBitsetsFixtures()
+{
+	struct CanariedBitset
+	{
+		uint32_t canaryBefore = 0xDEADBEEF;
+		rage::atPlayerBitsets bitset;
+		uint32_t canaryAfter = 0xCAFEBABE;
+	} fixtureStorage;
+
+	static_assert(sizeof(fixtureStorage.bitset) == 16);
+
+	// Test valid indices 0, 31, 32, 63, 64, 95, 96, 127
+	for (uint32_t index : { 0u, 31u, 32u, 63u, 64u, 95u, 96u, 127u })
+	{
+		fixtureStorage.bitset.Clear();
+		const uint8_t physicalIndex = static_cast<uint8_t>(index);
+		const uint32_t expectedWord = index / 32;
+		const uint32_t bit = index % 32;
+		const uint32_t expectedMask = uint32_t(1) << bit;
+
+		if (bit == 31)
+		{
+			if (expectedMask != 0x80000000u)
+			{
+				FatalError("atPlayerBitsets fixture failed: bit 31 mask is not 0x80000000");
+				return;
+			}
+		}
+
+		// 1. Fresh storage is clear
+		if (fixtureStorage.bitset.IsSet(physicalIndex))
+		{
+			FatalError("atPlayerBitsets fixture failed: fresh storage not clear for index %u", index);
+			return;
+		}
+
+		// 2. SetValue sets exact expected word and mask
+		fixtureStorage.bitset.SetValue(physicalIndex);
+
+		const uint32_t* words = reinterpret_cast<const uint32_t*>(&fixtureStorage.bitset);
+		if (words[expectedWord] != expectedMask)
+		{
+			FatalError("atPlayerBitsets fixture failed: word %u value 0x%08x != expected 0x%08x",
+				expectedWord, words[expectedWord], expectedMask);
+			return;
+		}
+
+		// 3. IsSet returns true
+		if (!fixtureStorage.bitset.IsSet(physicalIndex))
+		{
+			FatalError("atPlayerBitsets fixture failed: IsSet returned false for index %u", index);
+			return;
+		}
+
+		// 4. Calling SetValue twice is idempotent
+		fixtureStorage.bitset.SetValue(physicalIndex);
+		if (words[expectedWord] != expectedMask)
+		{
+			FatalError("atPlayerBitsets fixture failed: SetValue idempotency failed for index %u", index);
+			return;
+		}
+
+		// 5. Neighboring words remain unchanged
+		for (uint32_t w = 0; w < 4; ++w)
+		{
+			if (w != expectedWord && words[w] != 0)
+			{
+				FatalError("atPlayerBitsets fixture failed: neighbor word %u modified for index %u", w, index);
+				return;
+			}
+		}
+
+		// 6. Canaries intact
+		if (fixtureStorage.canaryBefore != 0xDEADBEEF || fixtureStorage.canaryAfter != 0xCAFEBABE)
+		{
+			FatalError("atPlayerBitsets fixture failed: memory canary corrupted for index %u", index);
+			return;
+		}
+
+		// 7. ClearValue clears only requested bit
+		fixtureStorage.bitset.ClearValue(physicalIndex);
+		if (fixtureStorage.bitset.IsSet(physicalIndex) || words[expectedWord] != 0)
+		{
+			FatalError("atPlayerBitsets fixture failed: ClearValue failed to clear bit for index %u", index);
+			return;
+		}
+	}
+
+	// Test invalid indices 128, 255
+	fixtureStorage.bitset.Clear();
+	const uint8_t rawBefore[16] = {};
+
+	for (uint32_t invalidIdx : { 128u, 255u })
+	{
+		const uint8_t physicalIndex = static_cast<uint8_t>(invalidIdx);
+
+		if (fixtureStorage.bitset.IsSet(physicalIndex))
+		{
+			FatalError("atPlayerBitsets fixture failed: IsSet returned true for invalid index %u", invalidIdx);
+			return;
+		}
+
+		fixtureStorage.bitset.SetValue(physicalIndex);
+		if (memcmp(&fixtureStorage.bitset, rawBefore, 16) != 0)
+		{
+			FatalError("atPlayerBitsets fixture failed: SetValue wrote to invalid index %u", invalidIdx);
+			return;
+		}
+
+		fixtureStorage.bitset.ClearValue(physicalIndex);
+		if (memcmp(&fixtureStorage.bitset, rawBefore, 16) != 0)
+		{
+			FatalError("atPlayerBitsets fixture failed: ClearValue wrote to invalid index %u", invalidIdx);
+			return;
+		}
+
+		if (fixtureStorage.canaryBefore != 0xDEADBEEF || fixtureStorage.canaryAfter != 0xCAFEBABE)
+		{
+			FatalError("atPlayerBitsets fixture failed: memory canary corrupted for invalid index %u", invalidIdx);
+			return;
+		}
+	}
+
+	trace("atPlayerBitsets fixture: all valid (0..127) and invalid (128, 255) checks passed\n");
+}
 #endif
 static void RunRemotePlayerBitsetNegativeFixture()
 {
@@ -2655,6 +2781,7 @@ static bool InstallRemotePlayerBitsetHook()
 	RunNetObjectScopeStateFixtures();
 	RunObjectIdSafetyFixtures();
 	RunObjectAckAndTargetingFixtures();
+	RunAtPlayerBitsetsFixtures();
 #endif
 
 	return ApplyRemotePlayerBitsetHook(preflight);
