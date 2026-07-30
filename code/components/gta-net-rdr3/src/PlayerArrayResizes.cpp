@@ -988,7 +988,7 @@ void UpdatePlayerFocusPosition(void* objMgr, CNetGamePlayer* player)
 		}
 	}
 
-	if (playerIndex > kMaxPlayers)
+	if (playerIndex >= kMaxPlayers)
 	{
 		return;
 	}
@@ -1027,7 +1027,7 @@ DirectX::XMVECTOR* GetPlayerFocusPosition(DirectX::XMVECTOR* position, CNetGameP
 		}
 	}
 
-	if (playerIndex > kMaxPlayers)
+	if (playerIndex >= kMaxPlayers)
 	{
 		return nullptr;
 	}
