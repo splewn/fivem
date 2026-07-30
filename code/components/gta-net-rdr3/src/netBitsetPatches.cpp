@@ -49,6 +49,19 @@ constexpr size_t kBitsetArraySize = kMaxPlayers / kBitsSize;
 using PlayerBitset = uint32_t[kMaxPlayers][kBitsetArraySize];
 using ObjectBitset = uint32_t[kMaxObjects][kBitsetArraySize];
 
+inline bool GetExtendedPlayerBitsetIndex(uint8_t physicalIndex, uint32_t& outWordIndex, uint32_t& outBitMask)
+{
+	if (physicalIndex < 32 || physicalIndex >= kMaxPlayers)
+	{
+		return false;
+	}
+
+	outWordIndex = (physicalIndex / kBitsSize) - 1;
+	const uint32_t bit = physicalIndex % kBitsSize;
+	outBitMask = uint32_t(1) << bit;
+	return true;
+}
+
 // Word zero mirrors the native membership slot conceptually; the validated
 // high-index bridge writes only words one through three.
 using RemotePlayerMembershipStorage = std::array<uint32_t, kBitsetArraySize>;
@@ -113,17 +126,14 @@ static bool netObject__IsPlayerAcknowledged(rage::netObject* object, CNetGamePla
 		return g_origNetobjIsPlayerAcknowledged ? g_origNetobjIsPlayerAcknowledged(object, player) : false;
 	}
 
-	if (physicalIndex >= kMaxPlayers)
+	uint32_t wordIndex = 0;
+	uint32_t mask = 0;
+	if (!GetExtendedPlayerBitsetIndex(physicalIndex, wordIndex, mask))
 	{
 		return false;
 	}
 
-	int index = (physicalIndex / 32) - 1;
-	int bit = physicalIndex % 32;
-
-	uint32_t bitset = g_netObjAcknowledgement[objectId][index];
-
-	return (bitset >> bit) & 1;
+	return (g_netObjAcknowledgement[objectId][wordIndex] & mask) != 0;
 }
 
 static uint32_t (*g_origNetObjectSetPlayerAcknowledged)(rage::netObject*, CNetGamePlayer*, bool);
@@ -148,24 +158,23 @@ static uint32_t netObject__setPlayerAcknowledged(rage::netObject* object, CNetGa
 		return g_origNetObjectSetPlayerAcknowledged ? g_origNetObjectSetPlayerAcknowledged(object, player, state) : 0;
 	}
 
-	if (physicalIndex >= kMaxPlayers)
+	uint32_t wordIndex = 0;
+	uint32_t mask = 0;
+	if (!GetExtendedPlayerBitsetIndex(physicalIndex, wordIndex, mask))
 	{
 		return 0;
 	}
 
-	int index = (physicalIndex / kBitsSize) - 1;
-	int bit = physicalIndex % kBitsSize;
-
 	if (state)
 	{
-		g_netObjAcknowledgement[objectId][index] |= (1 << bit);
+		g_netObjAcknowledgement[objectId][wordIndex] |= mask;
 	}
 	else
 	{
-		g_netObjAcknowledgement[objectId][index] &= ~(1 << bit);
+		g_netObjAcknowledgement[objectId][wordIndex] &= ~mask;
 	}
 
-	return g_netObjAcknowledgement[objectId][index];
+	return g_netObjAcknowledgement[objectId][wordIndex];
 }
 
 // netObject Pending removal, we can stub this in onesync
@@ -237,21 +246,20 @@ static bool netObject__setCanBeTargetted(rage::netObject* object, uint8_t physic
 		return g_origSetCanBeTargetted ? g_origSetCanBeTargetted(object, physicalIndex, state) : false;
 	}
 
-	if (physicalIndex >= kMaxPlayers)
+	uint32_t wordIndex = 0;
+	uint32_t mask = 0;
+	if (!GetExtendedPlayerBitsetIndex(physicalIndex, wordIndex, mask))
 	{
 		return false;
 	}
 
-	int index = (physicalIndex / kBitsSize) - 1;
-	int bit = physicalIndex % kBitsSize;
-
 	if (state)
 	{
-		g_netObjPlayerTargetting[objectId][index] |= (1 << bit);
+		g_netObjPlayerTargetting[objectId][wordIndex] |= mask;
 	}
 	else
 	{
-		g_netObjPlayerTargetting[objectId][index] &= ~(1 << bit);
+		g_netObjPlayerTargetting[objectId][wordIndex] &= ~mask;
 	}
 
 	return true;
@@ -276,15 +284,14 @@ static bool netObject__canBeTargetted(rage::netObject* object, uint8_t physicalI
 		return g_origCanBeTargetted ? g_origCanBeTargetted(object, physicalIndex) : false;
 	}
 
-	if (physicalIndex >= kMaxPlayers)
+	uint32_t wordIndex = 0;
+	uint32_t mask = 0;
+	if (!GetExtendedPlayerBitsetIndex(physicalIndex, wordIndex, mask))
 	{
 		return false;
 	}
 
-	int index = (physicalIndex / 32) - 1;
-	int bit = physicalIndex % 32;
-	uint32_t bitset = g_netObjPlayerTargetting[objectId][index];
-	return (bitset >> bit) & 1;
+	return (g_netObjPlayerTargetting[objectId][wordIndex] & mask) != 0;
 }
 
 static uint32_t (*g_netObject__setScopeState)(rage::netObject*, CNetGamePlayer*);
@@ -311,17 +318,16 @@ static uint32_t netObject__setScopeState(rage::netObject* object, CNetGamePlayer
 		return 0;
 	}
 
-	if (physicalIndex >= kMaxPlayers)
+	uint32_t wordIndex = 0;
+	uint32_t mask = 0;
+	if (!GetExtendedPlayerBitsetIndex(physicalIndex, wordIndex, mask))
 	{
 		return 0;
 	}
 
-	const uint32_t index = (physicalIndex / kBitsSize) - 1;
-	const uint32_t bit = physicalIndex % kBitsSize;
+	g_netObjScopeState[objectId][wordIndex] |= mask;
 
-	g_netObjScopeState[objectId][index] |= (uint32_t(1) << bit);
-
-	return g_netObjScopeState[objectId][index];
+	return g_netObjScopeState[objectId][wordIndex];
 }
 
 static constexpr char kRemotePlayerBitsetHookLabel[] =
@@ -2106,6 +2112,176 @@ static void RunObjectIdSafetyFixtures()
 	ClearNetObject(validObj0.AsObject());
 	ClearNetObject(validObjMax.AsObject());
 }
+
+static void RunObjectAckAndTargetingFixtures()
+{
+	ScopeStateFixtureObject dummyObj1{};
+	dummyObj1.syncData.objectId = 100;
+	ScopeStateFixtureObject dummyObj2{};
+	dummyObj2.syncData.objectId = 200;
+
+	memset(g_netObjAcknowledgement[100], 0, sizeof(g_netObjAcknowledgement[100]));
+	memset(g_netObjAcknowledgement[200], 0, sizeof(g_netObjAcknowledgement[200]));
+	memset(g_netObjPlayerTargetting[100], 0, sizeof(g_netObjPlayerTargetting[100]));
+	memset(g_netObjPlayerTargetting[200], 0, sizeof(g_netObjPlayerTargetting[200]));
+
+	const auto productionStorageBefore = g_remotePlayersInScope;
+	const auto scopeStateBefore = g_netObjScopeState[100];
+
+	ScopeStateFixturePlayer dummyPlayer{};
+
+	// Test boundary indices 32, 63, 64, 95, 96, 127 for ACK
+	for (uint32_t index : { 32u, 63u, 64u, 95u, 96u, 127u })
+	{
+		dummyPlayer.physicalIndex = static_cast<uint8_t>(index);
+		const uint32_t targetWord = (index / kBitsSize) - 1;
+		const uint32_t bit = index % kBitsSize;
+		const uint32_t expectedMask = uint32_t(1) << bit;
+
+		if (bit == 31)
+		{
+			if (expectedMask != 0x80000000u)
+			{
+				FatalError("ACK fixture failed: bit 31 mask is not 0x80000000");
+				return;
+			}
+		}
+
+		// Set ACK true
+		const uint32_t setRes = netObject__setPlayerAcknowledged(dummyObj1.AsObject(), dummyPlayer.AsPlayer(), true);
+		const bool isAck = netObject__IsPlayerAcknowledged(dummyObj1.AsObject(), dummyPlayer.AsPlayer());
+
+		const bool wordOk = (g_netObjAcknowledgement[100][targetWord] & expectedMask) != 0;
+		const bool retOk = (setRes == g_netObjAcknowledgement[100][targetWord]);
+		const bool isOk = isAck;
+
+		// Repeat set
+		const uint32_t setRes2 = netObject__setPlayerAcknowledged(dummyObj1.AsObject(), dummyPlayer.AsPlayer(), true);
+		const bool repeatOk = (setRes2 == setRes);
+
+		// Object 2 clean
+		bool obj2Clean = true;
+		for (size_t i = 0; i < kBitsetArraySize; ++i)
+		{
+			if (g_netObjAcknowledgement[200][i] != 0)
+			{
+				obj2Clean = false;
+			}
+		}
+
+		const bool passed = wordOk && retOk && isOk && repeatOk && obj2Clean;
+		trace("ACK fixture: index=%u targetWord=%u bit=%u mask=0x%08x isAck=%s passed=%s\n",
+			index, targetWord, bit, expectedMask,
+			RemotePlayerBitsetFixtureCheck(isAck),
+			RemotePlayerBitsetFixtureCheck(passed));
+
+		if (!passed)
+		{
+			FatalError("ACK fixture failed for high physical index %u", index);
+			return;
+		}
+
+		// Clear ACK
+		netObject__setPlayerAcknowledged(dummyObj1.AsObject(), dummyPlayer.AsPlayer(), false);
+		const bool isCleared = !netObject__IsPlayerAcknowledged(dummyObj1.AsObject(), dummyPlayer.AsPlayer());
+		if (!isCleared)
+		{
+			FatalError("ACK clear fixture failed for high physical index %u", index);
+			return;
+		}
+	}
+
+	// Test boundary indices 32, 63, 64, 95, 96, 127 for Targeting
+	for (uint32_t index : { 32u, 63u, 64u, 95u, 96u, 127u })
+	{
+		const uint32_t targetWord = (index / kBitsSize) - 1;
+		const uint32_t bit = index % kBitsSize;
+		const uint32_t expectedMask = uint32_t(1) << bit;
+
+		// Set targeting true
+		const bool setTargetRes = netObject__setCanBeTargetted(dummyObj1.AsObject(), static_cast<uint8_t>(index), true);
+		const bool canTarget = netObject__canBeTargetted(dummyObj1.AsObject(), static_cast<uint8_t>(index));
+
+		const bool wordOk = (g_netObjPlayerTargetting[100][targetWord] & expectedMask) != 0;
+		const bool canTargetOk = setTargetRes && canTarget;
+
+		// Clear targeting false
+		const bool clearTargetRes = netObject__setCanBeTargetted(dummyObj1.AsObject(), static_cast<uint8_t>(index), false);
+		const bool cannotTarget = !netObject__canBeTargetted(dummyObj1.AsObject(), static_cast<uint8_t>(index));
+		const bool clearOk = clearTargetRes && cannotTarget;
+
+		const bool passed = wordOk && canTargetOk && clearOk;
+		trace("Targeting fixture: index=%u targetWord=%u bit=%u mask=0x%08x canTarget=%s clearOk=%s passed=%s\n",
+			index, targetWord, bit, expectedMask,
+			RemotePlayerBitsetFixtureCheck(canTarget),
+			RemotePlayerBitsetFixtureCheck(clearOk),
+			RemotePlayerBitsetFixtureCheck(passed));
+
+		if (!passed)
+		{
+			FatalError("Targeting fixture failed for high physical index %u", index);
+			return;
+		}
+	}
+
+	// Test invalid indices 128, 255 for ACK and Targeting
+	for (uint32_t index : { 128u, 255u })
+	{
+		dummyPlayer.physicalIndex = static_cast<uint8_t>(index);
+		uint32_t ack1Before[kBitsetArraySize];
+		uint32_t target1Before[kBitsetArraySize];
+		memcpy(ack1Before, g_netObjAcknowledgement[100], sizeof(ack1Before));
+		memcpy(target1Before, g_netObjPlayerTargetting[100], sizeof(target1Before));
+
+		const uint32_t ackSet = netObject__setPlayerAcknowledged(dummyObj1.AsObject(), dummyPlayer.AsPlayer(), true);
+		const bool ackIs = netObject__IsPlayerAcknowledged(dummyObj1.AsObject(), dummyPlayer.AsPlayer());
+		const bool targetSet = netObject__setCanBeTargetted(dummyObj1.AsObject(), static_cast<uint8_t>(index), true);
+		const bool targetCan = netObject__canBeTargetted(dummyObj1.AsObject(), static_cast<uint8_t>(index));
+
+		const bool rejected = (ackSet == 0) && (!ackIs) && (!targetSet) && (!targetCan);
+		const bool ackUnchanged = (memcmp(ack1Before, g_netObjAcknowledgement[100], sizeof(ack1Before)) == 0);
+		const bool targetUnchanged = (memcmp(target1Before, g_netObjPlayerTargetting[100], sizeof(target1Before)) == 0);
+
+		const bool passed = rejected && ackUnchanged && targetUnchanged;
+		trace("ACK/Targeting out-of-range fixture: index=%u rejected=%s passed=%s\n",
+			index, RemotePlayerBitsetFixtureCheck(rejected), RemotePlayerBitsetFixtureCheck(passed));
+
+		if (!passed)
+		{
+			FatalError("ACK/Targeting out-of-range fixture failed for index %u", index);
+			return;
+		}
+	}
+
+	// Verify ClearNetObject resets ACK, Scope, and Targeting
+	g_netObjAcknowledgement[100][0] = 0x12345678;
+	g_netObjPlayerTargetting[100][0] = 0x87654321;
+	ClearNetObject(dummyObj1.AsObject());
+
+	bool resetOk = true;
+	for (size_t i = 0; i < kBitsetArraySize; ++i)
+	{
+		if (g_netObjAcknowledgement[100][i] != 0 || g_netObjPlayerTargetting[100][i] != 0)
+		{
+			resetOk = false;
+		}
+	}
+	if (!resetOk)
+	{
+		FatalError("ClearNetObject fixture failed for ACK/Targeting storage");
+		return;
+	}
+
+	// Verify scope state and global membership remained untouched
+	const bool scopeStateUnchanged = (memcmp(g_netObjScopeState[100], scopeStateBefore, sizeof(scopeStateBefore)) == 0);
+	const bool globalMembershipUnchanged = (g_remotePlayersInScope == productionStorageBefore);
+
+	if (!scopeStateUnchanged || !globalMembershipUnchanged)
+	{
+		FatalError("ACK/Targeting fixture mutated scope state or global membership storage");
+		return;
+	}
+}
 #endif
 static void RunRemotePlayerBitsetNegativeFixture()
 {
@@ -2478,6 +2654,7 @@ static bool InstallRemotePlayerBitsetHook()
 	RunRemotePlayerMembershipStorageFixtures();
 	RunNetObjectScopeStateFixtures();
 	RunObjectIdSafetyFixtures();
+	RunObjectAckAndTargetingFixtures();
 #endif
 
 	return ApplyRemotePlayerBitsetHook(preflight);
