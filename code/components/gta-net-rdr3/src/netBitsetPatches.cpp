@@ -52,6 +52,7 @@ void ClearNetObject(rage::netObject* object)
 {
 	uint16_t objectId = object->GetObjectId();
 	memset(g_netObjAcknowledgement[objectId], 0, sizeof(g_netObjAcknowledgement[objectId]));
+	memset(g_netObjScopeState[objectId], 0, sizeof(g_netObjScopeState[objectId]));
 	memset(g_netObjPlayerTargetting[objectId], 0, sizeof(g_netObjPlayerTargetting[objectId]));
 }
 
@@ -198,13 +199,33 @@ static bool netObject__canBeTargetted(rage::netObject* object, uint8_t physicalI
 static uint32_t (*g_netObject__setScopeState)(rage::netObject*, CNetGamePlayer*);
 static uint32_t netObject__setScopeState(rage::netObject* object, CNetGamePlayer* player)
 {
+	if (!object || !player)
+	{
+		return 0;
+	}
+
 	uint8_t physicalIndex = player->physicalPlayerIndex();
 	if (!icgi->OneSyncEnabled || physicalIndex < 0x20)
 	{
-		return g_netObject__setScopeState(object, player);
+		if (g_netObject__setScopeState)
+		{
+			return g_netObject__setScopeState(object, player);
+		}
+		return 0;
 	}
 
-	return 0;
+	if (physicalIndex >= kMaxPlayers)
+	{
+		return 0;
+	}
+
+	const uint16_t objectId = object->GetObjectId();
+	const uint32_t index = (physicalIndex / kBitsSize) - 1;
+	const uint32_t bit = physicalIndex % kBitsSize;
+
+	g_netObjScopeState[objectId][index] |= (uint32_t(1) << bit);
+
+	return g_netObjScopeState[objectId][index];
 }
 
 static constexpr char kRemotePlayerBitsetHookLabel[] =
@@ -1748,6 +1769,185 @@ static void RunRemotePlayerMembershipStorageFixtures()
 			"storage for %s", kRemotePlayerBitsetHookLabel);
 	}
 }
+
+#ifdef _DEBUG
+struct alignas(16) ScopeStateFixturePlayer
+{
+	void* vtbl = nullptr;
+	uint8_t pad[16] = {};
+	uint8_t activePlayerIndex = 0;
+	uint8_t physicalIndex = 0;
+
+	CNetGamePlayer* AsPlayer()
+	{
+		return reinterpret_cast<CNetGamePlayer*>(this);
+	}
+};
+
+struct alignas(16) ScopeStateFixtureObject
+{
+	void* vtbl = nullptr;
+	rage::CNetworkSyncDataULBase syncData{};
+
+	rage::netObject* AsObject()
+	{
+		return reinterpret_cast<rage::netObject*>(this);
+	}
+};
+
+static uint32_t g_mockNativeScopeWords[65536] = {};
+static uint32_t MockNativeSetScopeState(rage::netObject* obj, CNetGamePlayer* player)
+{
+	uint8_t idx = player->physicalPlayerIndex();
+	uint16_t id = obj->GetObjectId();
+	g_mockNativeScopeWords[id] |= (uint32_t(1) << idx);
+	return g_mockNativeScopeWords[id];
+}
+
+static void RunNetObjectScopeStateFixtures()
+{
+	ScopeStateFixtureObject dummyObj1{};
+	dummyObj1.syncData.objectId = 100;
+	ScopeStateFixtureObject dummyObj2{};
+	dummyObj2.syncData.objectId = 200;
+
+	memset(g_netObjScopeState[100], 0, sizeof(g_netObjScopeState[100]));
+	memset(g_netObjScopeState[200], 0, sizeof(g_netObjScopeState[200]));
+	memset(g_mockNativeScopeWords, 0, sizeof(g_mockNativeScopeWords));
+
+	const auto productionStorageBefore = g_remotePlayersInScope;
+	const auto origNativeFunc = g_netObject__setScopeState;
+	g_netObject__setScopeState = MockNativeSetScopeState;
+
+	ScopeStateFixturePlayer dummyPlayer{};
+
+	for (uint32_t index : { 0u, 31u, 32u, 63u, 64u, 95u, 96u, 127u })
+	{
+		dummyPlayer.physicalIndex = static_cast<uint8_t>(index);
+		const uint32_t result = netObject__setScopeState(dummyObj1.AsObject(), dummyPlayer.AsPlayer());
+
+		if (index < 32)
+		{
+			const uint32_t expectedNative = uint32_t(1) << index;
+			const bool nativeOk = (result == expectedNative) && (g_mockNativeScopeWords[100] == expectedNative);
+			bool extZero = true;
+			for (size_t i = 0; i < kBitsetArraySize; ++i)
+			{
+				if (g_netObjScopeState[100][i] != 0)
+				{
+					extZero = false;
+				}
+			}
+			bool obj2Clean = true;
+			for (size_t i = 0; i < kBitsetArraySize; ++i)
+			{
+				if (g_netObjScopeState[200][i] != 0)
+				{
+					obj2Clean = false;
+				}
+			}
+			const bool passed = nativeOk && extZero && obj2Clean;
+			trace("Scope-state fixture: index=%u low-path result=0x%08x nativeOk=%s extZero=%s obj2Clean=%s passed=%s\n",
+				index, result,
+				RemotePlayerBitsetFixtureCheck(nativeOk),
+				RemotePlayerBitsetFixtureCheck(extZero),
+				RemotePlayerBitsetFixtureCheck(obj2Clean),
+				RemotePlayerBitsetFixtureCheck(passed));
+			if (!passed)
+			{
+				g_netObject__setScopeState = origNativeFunc;
+				FatalError("NetObject scope-state fixture failed for low physical index %u", index);
+				return;
+			}
+		}
+		else
+		{
+			const uint32_t targetWord = (index / kBitsSize) - 1;
+			const uint32_t bit = index % kBitsSize;
+			const uint32_t expectedMask = uint32_t(1) << bit;
+
+			const bool wordOk = (g_netObjScopeState[100][targetWord] & expectedMask) != 0;
+			const bool retOk = (result == g_netObjScopeState[100][targetWord]);
+			bool obj2Clean = true;
+			for (size_t i = 0; i < kBitsetArraySize; ++i)
+			{
+				if (g_netObjScopeState[200][i] != 0)
+				{
+					obj2Clean = false;
+				}
+			}
+			const bool passed = wordOk && retOk && obj2Clean;
+			trace("Scope-state fixture: index=%u high-path targetWord=%u bit=%u mask=0x%08x wordVal=0x%08x retOk=%s obj2Clean=%s passed=%s\n",
+				index, targetWord, bit, expectedMask, g_netObjScopeState[100][targetWord],
+				RemotePlayerBitsetFixtureCheck(retOk),
+				RemotePlayerBitsetFixtureCheck(obj2Clean),
+				RemotePlayerBitsetFixtureCheck(passed));
+			if (!passed)
+			{
+				g_netObject__setScopeState = origNativeFunc;
+				FatalError("NetObject scope-state fixture failed for high physical index %u", index);
+				return;
+			}
+		}
+	}
+
+	for (uint32_t index : { 128u, 255u })
+	{
+		dummyPlayer.physicalIndex = static_cast<uint8_t>(index);
+		uint32_t obj1Before[kBitsetArraySize];
+		uint32_t obj2Before[kBitsetArraySize];
+		memcpy(obj1Before, g_netObjScopeState[100], sizeof(obj1Before));
+		memcpy(obj2Before, g_netObjScopeState[200], sizeof(obj2Before));
+
+		const uint32_t result = netObject__setScopeState(dummyObj1.AsObject(), dummyPlayer.AsPlayer());
+
+		const bool rejected = (result == 0);
+		const bool obj1Unchanged = (memcmp(obj1Before, g_netObjScopeState[100], sizeof(obj1Before)) == 0);
+		const bool obj2Unchanged = (memcmp(obj2Before, g_netObjScopeState[200], sizeof(obj2Before)) == 0);
+		const bool passed = rejected && obj1Unchanged && obj2Unchanged;
+		trace("Scope-state fixture: index=%u out-of-range rejected=%s obj1Unchanged=%s obj2Unchanged=%s passed=%s\n",
+			index,
+			RemotePlayerBitsetFixtureCheck(rejected),
+			RemotePlayerBitsetFixtureCheck(obj1Unchanged),
+			RemotePlayerBitsetFixtureCheck(obj2Unchanged),
+			RemotePlayerBitsetFixtureCheck(passed));
+		if (!passed)
+		{
+			g_netObject__setScopeState = origNativeFunc;
+			FatalError("NetObject scope-state out-of-range fixture failed for index %u", index);
+			return;
+		}
+	}
+
+	ClearNetObject(dummyObj1.AsObject());
+	bool clearPassed = true;
+	for (size_t i = 0; i < kBitsetArraySize; ++i)
+	{
+		if (g_netObjScopeState[100][i] != 0)
+		{
+			clearPassed = false;
+		}
+	}
+	trace("Scope-state fixture: ClearNetObject reset=%s\n", RemotePlayerBitsetFixtureCheck(clearPassed));
+	if (!clearPassed)
+	{
+		g_netObject__setScopeState = origNativeFunc;
+		FatalError("NetObject scope-state ClearNetObject fixture failed");
+		return;
+	}
+
+	const bool globalMembershipUnchanged = (g_remotePlayersInScope == productionStorageBefore);
+	trace("Scope-state fixture: globalMembershipUnchanged=%s\n", RemotePlayerBitsetFixtureCheck(globalMembershipUnchanged));
+	if (!globalMembershipUnchanged)
+	{
+		g_netObject__setScopeState = origNativeFunc;
+		FatalError("NetObject scope-state fixture mutated global g_remotePlayersInScope storage");
+		return;
+	}
+
+	g_netObject__setScopeState = origNativeFunc;
+}
+#endif
 static void RunRemotePlayerBitsetNegativeFixture()
 {
 	std::array<uint8_t, kRemotePlayerBitsetOverwriteSize> mutated{};
@@ -2117,6 +2317,7 @@ static bool InstallRemotePlayerBitsetHook()
 	RunRemotePlayerBitsetNegativeFixture();
 	RunRemotePlayerBitsetExecutableFixtures();
 	RunRemotePlayerMembershipStorageFixtures();
+	RunNetObjectScopeStateFixtures();
 #endif
 
 	return ApplyRemotePlayerBitsetHook(preflight);
